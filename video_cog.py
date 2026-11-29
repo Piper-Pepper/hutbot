@@ -103,7 +103,13 @@ R2V_MODEL_CHOICES = [
     app_commands.Choice(name="Seedance 2.0", value="seedance"),
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
 ]
-R2V_MAX_IMAGES = 5
+# Per-model reference image limits. Audio is a separate optional upload
+# and is limited to exactly one file by its FileUpload component and validation.
+R2V_IMAGE_LIMITS = {
+    "minimax": 15,
+    "seedance": 9,
+    "wan3": 10,
+}
 R2V_MAX_TOTAL_UPLOAD_BYTES = 24 * 1024 * 1024
 
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
@@ -197,17 +203,18 @@ if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
             self.cog = cog
             self.model_key = model_key
 
+            image_limit = R2V_IMAGE_LIMITS[model_key]
             self.prompt_input = discord.ui.TextInput(
                 style=discord.TextStyle.paragraph,
                 required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
-                placeholder="Describe the scene, motion and camera. Use @Image1…@Image5 for references.",
+                placeholder=f"Describe the scene, motion and camera. Use @Image1…@Image{image_limit} for references.",
             )
             self.image_upload = discord.ui.FileUpload(
                 custom_id="r2v_reference_images",
                 required=True,
                 min_values=1,
-                max_values=R2V_MAX_IMAGES,
+                max_values=min(image_limit, 10),
             )
             self.audio_upload = None
             if spec.get("audio"):
@@ -254,7 +261,10 @@ if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
             ))
             self.add_item(discord.ui.Label(
                 text="2 · Reference images",
-                description="Upload 1–5 images. Their upload order defines @Image1 to @Image5.",
+                description=(
+                    f"Upload 1–{min(image_limit, 10)} images."
+                    + (" Add images 11–15 in the next step if needed." if image_limit > 10 else " Their order defines the @Image references.")
+                ),
                 component=self.image_upload,
             ))
             if self.audio_upload is not None:
@@ -275,19 +285,133 @@ if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
             ))
 
         async def on_submit(self, interaction: discord.Interaction):
-            media_attachments = list(self.image_upload.values)
+            image_attachments = list(self.image_upload.values)
+            media_attachments = list(image_attachments)
             if self.audio_upload is not None:
                 media_attachments.extend(list(self.audio_upload.values))
+
+            prompt = str(self.prompt_input.value or "")
+            aspect_value = (
+                self.aspect_select.values[0] if self.aspect_select.values
+                else R2V_MODELS[self.model_key].get("default_aspect", "16:9")
+            )
+            duration = (
+                int(self.duration_select.values[0]) if self.duration_select.values
+                else (5 if 5 in R2V_MODELS[self.model_key]["durations"] else R2V_MODELS[self.model_key]["durations"][0])
+            )
+
+            # Discord limits each FileUpload component to 10 files. MiniMax's
+            # 15-image allowance is therefore completed in a second optional step.
+            if self.model_key == "minimax" and len(image_attachments) == 10:
+                await interaction.response.send_message(
+                    "You uploaded 10 reference images. You can render with these now, "
+                    "or add up to 5 more images first.",
+                    ephemeral=True,
+                    view=R2VSubmissionView(
+                        cog=self.cog,
+                        model_key=self.model_key,
+                        prompt=prompt,
+                        aspect_value=aspect_value,
+                        duration=duration,
+                        media_attachments=media_attachments,
+                        owner_id=interaction.user.id,
+                    ),
+                )
+                return
+
             await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._process_r2v_submission(
                 interaction=interaction,
                 model_key=self.model_key,
-                prompt=str(self.prompt_input.value or ""),
-                aspect_value=self.aspect_select.values[0] if self.aspect_select.values else R2V_MODELS[self.model_key].get("default_aspect", "16:9"),
-                duration=int(self.duration_select.values[0]) if self.duration_select.values else (5 if 5 in R2V_MODELS[self.model_key]["durations"] else R2V_MODELS[self.model_key]["durations"][0]),
+                prompt=prompt,
+                aspect_value=aspect_value,
+                duration=duration,
                 resolution=R2V_MODELS[self.model_key]["default_resolution"],
                 media_attachments=media_attachments,
             )
+
+
+    class R2VExtraImagesModal(discord.ui.Modal):
+        def __init__(self, parent_view):
+            super().__init__(title="MiniMax · Add 5 More Images", timeout=300)
+            self.parent_view = parent_view
+            self.extra_upload = discord.ui.FileUpload(
+                custom_id="r2v_extra_reference_images",
+                required=True,
+                min_values=1,
+                max_values=5,
+            )
+            self.add_item(discord.ui.Label(
+                text="Additional reference images",
+                description="Upload up to 5 more images. These become @Image11 to @Image15.",
+                component=self.extra_upload,
+            ))
+
+        async def on_submit(self, interaction: discord.Interaction):
+            extras = list(self.extra_upload.values)
+            if not extras:
+                await interaction.response.send_message("Please upload at least one additional image.", ephemeral=True)
+                return
+            for attachment in extras:
+                filename = (attachment.filename or "").lower()
+                mime = (attachment.content_type or "").lower()
+                if not (mime.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))):
+                    await interaction.response.send_message(
+                        f"`{attachment.filename}` is not an image. This extra upload accepts images only.",
+                        ephemeral=True,
+                    )
+                    return
+            combined = list(self.parent_view.media_attachments) + extras
+            if len([a for a in combined if not ((a.content_type or "").lower().startswith("audio/") or (a.filename or "").lower().endswith((".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")))]) > 15:
+                await interaction.response.send_message("MiniMax supports up to 15 reference images.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.parent_view.cog._process_r2v_submission(
+                interaction=interaction,
+                model_key=self.parent_view.model_key,
+                prompt=self.parent_view.prompt,
+                aspect_value=self.parent_view.aspect_value,
+                duration=self.parent_view.duration,
+                resolution=R2V_MODELS[self.parent_view.model_key]["default_resolution"],
+                media_attachments=combined,
+            )
+
+
+    class R2VSubmissionView(discord.ui.View):
+        def __init__(self, *, cog, model_key: str, prompt: str, aspect_value: str,
+                     duration: int, media_attachments: list[discord.Attachment], owner_id: int):
+            super().__init__(timeout=300)
+            self.cog = cog
+            self.model_key = model_key
+            self.prompt = prompt
+            self.aspect_value = aspect_value
+            self.duration = duration
+            self.media_attachments = list(media_attachments)
+            self.owner_id = owner_id
+
+        async def interaction_check(self, interaction: discord.Interaction) -> bool:
+            if interaction.user.id != self.owner_id:
+                await interaction.response.send_message("This upload step belongs to another user.", ephemeral=True)
+                return False
+            return True
+
+        @discord.ui.button(label="Add up to 5 more images", style=discord.ButtonStyle.primary)
+        async def add_more(self, interaction: discord.Interaction, button: discord.ui.Button):
+            await interaction.response.send_modal(R2VExtraImagesModal(self))
+
+        @discord.ui.button(label="Continue with 10 images", style=discord.ButtonStyle.success)
+        async def continue_with_ten(self, interaction: discord.Interaction, button: discord.ui.Button):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.cog._process_r2v_submission(
+                interaction=interaction,
+                model_key=self.model_key,
+                prompt=self.prompt,
+                aspect_value=self.aspect_value,
+                duration=self.duration,
+                resolution=R2V_MODELS[self.model_key]["default_resolution"],
+                media_attachments=list(self.media_attachments),
+            )
+            self.stop()
 else:
     R2VModal = None
 
@@ -1290,8 +1414,14 @@ class VeniceVideoCog(commands.Cog):
         if not media_attachments:
             await send_ephemeral(interaction, "❌ Please upload at least one reference image.")
             return
-        if len(media_attachments) > R2V_MAX_IMAGES + 1:
-            await send_ephemeral(interaction, "❌ Upload up to five images and one audio file.")
+        image_limit = R2V_IMAGE_LIMITS[model_key]
+        attachment_limit = image_limit + (1 if spec.get("audio") else 0)
+        if len(media_attachments) > attachment_limit:
+            audio_note = " and one audio file" if spec.get("audio") else ""
+            await send_ephemeral(
+                interaction,
+                f"❌ Upload up to {image_limit} images{audio_note}."
+            )
             return
         if aspect_value not in spec["aspects"]:
             await send_ephemeral(interaction, f"❌ Aspect ratio {aspect_value} is not supported by {spec['label']}.")
@@ -1363,8 +1493,11 @@ class VeniceVideoCog(commands.Cog):
         if not image_data_urls:
             await send_ephemeral(interaction, "❌ At least one reference image is required. Audio alone is not supported.")
             return
-        if len(image_data_urls) > R2V_MAX_IMAGES:
-            await send_ephemeral(interaction, "❌ You can upload at most five reference images.")
+        if len(image_data_urls) > image_limit:
+            await send_ephemeral(
+                interaction,
+                f"❌ {spec['label']} supports at most {image_limit} reference images."
+            )
             return
         if interaction.channel is None:
             await send_ephemeral(interaction, "❌ Could not determine the channel for the video result.")
