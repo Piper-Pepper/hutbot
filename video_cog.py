@@ -110,9 +110,9 @@ R2V_MODEL_CHOICES = [
 # Per-model reference image limits. Audio is a separate optional upload
 # and is limited to exactly one file by its FileUpload component and validation.
 R2V_IMAGE_LIMITS = {
-    "minimax": 15,
+    "minimax": 9,
     "seedance": 9,
-    "wan3": 10,
+    "wan3": 9,
 }
 R2V_MAX_TOTAL_UPLOAD_BYTES = 24 * 1024 * 1024
 
@@ -203,85 +203,72 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 # multiple resolutions, because Discord modals allow at most five components.
 if hasattr(discord.ui, "Label"):
     class R2VModal(discord.ui.Modal):
-        def __init__(self, cog, model_key: str):
+        def __init__(self, cog, model_key: str, selected_images: list[dict[str, Any]]):
             spec = R2V_MODELS[model_key]
             super().__init__(title=f"{spec['label']} · R2V Setup", timeout=300)
-            self.cog = cog
-            self.model_key = model_key
-            limit = R2V_IMAGE_LIMITS[model_key]
+            self.cog, self.model_key = cog, model_key
+            self.selected_images = list(selected_images)
             self.prompt_input = discord.ui.TextInput(
                 style=discord.TextStyle.paragraph, required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
-                placeholder=f"Describe scene, motion and camera. Use @Image1…@Image{limit}.",
-            )
-            self.image_urls_input = discord.ui.TextInput(
-                style=discord.TextStyle.paragraph, required=True, max_length=4000,
-                placeholder="https://…/image1.jpg\nhttps://…/image2.png",
-            )
+                placeholder="Describe scene, motion and camera. Image tags are added automatically.")
+            self.add_item(discord.ui.Label(text="Prompt", component=self.prompt_input))
             self.audio_url_input = None
             if spec.get("audio"):
                 self.audio_url_input = discord.ui.TextInput(
                     style=discord.TextStyle.short, required=False, max_length=1000,
-                    placeholder="Optional direct MP3/WAV URL",
-                )
+                    placeholder="Optional direct MP3/WAV URL")
+                self.add_item(discord.ui.Label(text="Audio URL (optional)", component=self.audio_url_input))
             self.aspect_select = discord.ui.Select(
                 placeholder="Aspect ratio", min_values=1, max_values=1,
                 options=[discord.SelectOption(
                     label=("Adaptive · Follow references" if a == "adaptive" else a),
-                    value=a, default=(a == spec.get("default_aspect", "16:9")),
-                ) for a in spec["aspects"]],
-            )
-            default_duration = 5 if 5 in spec["durations"] else spec["durations"][0]
+                    value=a, default=(a == spec.get("default_aspect", "16:9")))
+                    for a in spec["aspects"]])
             self.duration_select = discord.ui.Select(
                 placeholder="Clip duration", min_values=1, max_values=1,
-                options=[discord.SelectOption(label=f"{d} seconds", value=str(d), default=d == default_duration)
-                         for d in spec["durations"]],
-            )
-            self.add_item(discord.ui.Label(text="1 · Prompt", component=self.prompt_input))
-            self.add_item(discord.ui.Label(
-                text=f"2 · Image URLs (1–{limit})",
-                description="One direct, publicly accessible image URL per line. The order defines @Image1, @Image2…",
-                component=self.image_urls_input,
-            ))
-            if self.audio_url_input is not None:
-                self.add_item(discord.ui.Label(
-                    text="3 · Audio URL (optional)",
-                    description="Direct MP3 or WAV link. Leave empty if unused.",
-                    component=self.audio_url_input,
-                ))
-            self.add_item(discord.ui.Label(text="4 · Aspect ratio", component=self.aspect_select))
-            self.add_item(discord.ui.Label(text="5 · Duration", component=self.duration_select))
+                options=[discord.SelectOption(label=f"{d} seconds", value=str(d),
+                    default=d == (5 if 5 in spec["durations"] else spec["durations"][0]))
+                    for d in spec["durations"]])
+            self.add_item(discord.ui.Label(text="Aspect ratio", component=self.aspect_select))
+            self.add_item(discord.ui.Label(text="Duration", component=self.duration_select))
 
         async def on_submit(self, interaction: discord.Interaction):
-            urls = [line.strip() for line in str(self.image_urls_input.value or "").splitlines() if line.strip()]
-            audio_url = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
             spec = R2V_MODELS[self.model_key]
-            if not urls or len(urls) > R2V_IMAGE_LIMITS[self.model_key]:
+            prompt = str(self.prompt_input.value or "").strip()
+            prompt = re.sub(r"(?<!\S)@Image\d+(?!\S)", "", prompt).strip()
+            tags = " ".join(f"@Image{i}" for i in range(1, len(self.selected_images) + 1))
+            final_prompt = f"{prompt} {tags}" if prompt else tags
+            if len(final_prompt) > int(spec["prompt_limit"]):
                 await interaction.response.send_message(
-                    f"Please provide between 1 and {R2V_IMAGE_LIMITS[self.model_key]} image URLs.", ephemeral=True)
+                    f"Prompt plus automatic image tags exceeds the {spec['prompt_limit']:,} character limit.",
+                    ephemeral=True)
                 return
+            urls = [str(x["source_url"]) for x in self.selected_images]
+            audio = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
             aspect = self.aspect_select.values[0] if self.aspect_select.values else spec.get("default_aspect", "16:9")
             duration = int(self.duration_select.values[0]) if self.duration_select.values else spec["durations"][0]
             if self.model_key == "minimax":
                 await interaction.response.defer(ephemeral=True, thinking=True)
                 await self.cog._process_r2v_submission(
-                    interaction, self.model_key, str(self.prompt_input.value or ""),
-                    aspect, duration, spec["default_resolution"], urls, audio_url or None)
+                    interaction, self.model_key, final_prompt, aspect, duration,
+                    spec["default_resolution"], urls, audio or None, library_images=self.selected_images)
             else:
                 await interaction.response.send_message(
                     f"🎞️ **{spec['label']}** · Choose output resolution:", ephemeral=True,
                     view=R2VResolutionView(
-                        cog=self.cog, model_key=self.model_key,
-                        prompt=str(self.prompt_input.value or ""), aspect_value=aspect,
-                        duration=duration, image_urls=urls, audio_url=audio_url or None,
-                        owner_id=interaction.user.id))
-
+                        cog=self.cog, model_key=self.model_key, prompt=final_prompt,
+                        aspect_value=aspect, duration=duration, image_urls=urls,
+                        audio_url=audio or None, owner_id=interaction.user.id,
+                        library_images=self.selected_images))
     class R2VResolutionView(discord.ui.View):
-        def __init__(self, *, cog, model_key, prompt, aspect_value, duration, image_urls, audio_url, owner_id):
+        def __init__(self, *, cog, model_key, prompt, aspect_value, duration,
+                     image_urls, audio_url, owner_id, library_images=None):
             super().__init__(timeout=300)
             self.cog, self.model_key, self.prompt = cog, model_key, prompt
             self.aspect_value, self.duration = aspect_value, duration
             self.image_urls, self.audio_url, self.owner_id = list(image_urls), audio_url, owner_id
+            self.library_images = list(library_images or [])
             spec = R2V_MODELS[model_key]
             self.resolution = spec["default_resolution"]
             self.resolution_select = discord.ui.Select(
@@ -290,28 +277,169 @@ if hasattr(discord.ui, "Label"):
                          for v in spec["resolutions"]])
             self.resolution_select.callback = self._select_resolution
             self.add_item(self.resolution_select)
-
         async def interaction_check(self, interaction):
             if interaction.user.id != self.owner_id:
                 await interaction.response.send_message("This setup belongs to another user.", ephemeral=True)
                 return False
             return True
-
         async def _select_resolution(self, interaction):
             self.resolution = self.resolution_select.values[0]
             await interaction.response.edit_message(
                 content=f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Resolution: **{self.resolution}**\nPress **Start rendering**.", view=self)
-
         @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success)
         async def start_rendering(self, interaction, button):
             await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._process_r2v_submission(
                 interaction, self.model_key, self.prompt, self.aspect_value,
-                self.duration, self.resolution, list(self.image_urls), self.audio_url)
+                self.duration, self.resolution, self.image_urls, self.audio_url,
+                library_images=self.library_images)
             self.stop()
 else:
     R2VModal = None
 
+
+class R2VLibraryImageModal(discord.ui.Modal):
+    def __init__(self, *, cog, image=None):
+        super().__init__(title="Edit R2V image" if image else "Add R2V image", timeout=300)
+        self.cog, self.image = cog, image
+        self.name_input = discord.ui.TextInput(
+            label="Image name", required=True, max_length=80,
+            default=str(image["name"]) if image else None, placeholder="e.g. Piper portrait")
+        self.url_input = discord.ui.TextInput(
+            label="Direct image URL", required=True, max_length=1000,
+            default=str(image["source_url"]) if image else None, placeholder="https://…/image.jpg")
+        self.add_item(self.name_input)
+        self.add_item(self.url_input)
+    async def on_submit(self, interaction):
+        if not interaction.guild:
+            await interaction.response.send_message("Use this inside the server.", ephemeral=True)
+            return
+        name, url = str(self.name_input.value).strip(), str(self.url_input.value).strip()
+        try:
+            await self.cog._download_r2v_url(url, role="image")
+            if self.image:
+                await self.cog.r2v_projects.update_library_image(
+                    interaction.guild.id, interaction.user.id, int(self.image["image_id"]), name, url)
+            else:
+                await self.cog.r2v_projects.add_library_image(
+                    interaction.guild.id, interaction.user.id, name, url)
+        except Exception as exc:
+            await interaction.response.send_message(
+                f"Could not save image: {sanitize_error_text(str(exc), 300)}", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Saved **{discord.utils.escape_markdown(name)}** in your R2V library.", ephemeral=True)
+
+
+class R2VImageSelectionView(discord.ui.View):
+    def __init__(self, *, cog, owner_id, guild_id, model_key, images, page=0):
+        super().__init__(timeout=300)
+        self.cog, self.owner_id, self.guild_id, self.model_key = cog, owner_id, guild_id, model_key
+        self.images, self.page, self.selected_ids = images, page, set()
+        self._build()
+    def _build(self):
+        self.clear_items()
+        page_items = self.images[self.page*25:(self.page+1)*25]
+        if page_items:
+            select = discord.ui.Select(
+                placeholder=f"Select up to {R2V_IMAGE_LIMITS[self.model_key]} references",
+                min_values=0, max_values=min( R2V_IMAGE_LIMITS[self.model_key], len(page_items)),
+                options=[discord.SelectOption(
+                    label=str(x["name"])[:100], value=str(x["image_id"]),
+                    default=int(x["image_id"]) in self.selected_ids) for x in page_items])
+            select.callback = self._select
+            self.add_item(select)
+        if self.page:
+            b=discord.ui.Button(label="Previous", style=discord.ButtonStyle.secondary)
+            b.callback=self._previous; self.add_item(b)
+        if (self.page+1)*25 < len(self.images):
+            b=discord.ui.Button(label="Next", style=discord.ButtonStyle.secondary)
+            b.callback=self._next; self.add_item(b)
+        b=discord.ui.Button(label=f"Use {len(self.selected_ids)} selected", style=discord.ButtonStyle.success,
+                            disabled=not self.selected_ids or len(self.selected_ids)>R2V_IMAGE_LIMITS[self.model_key])
+        b.callback=self._confirm; self.add_item(b); self.confirm_button=b
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This selection belongs to another user.", ephemeral=True)
+            return False
+        return True
+    def _ordered(self):
+        return [x for x in self.images if int(x["image_id"]) in self.selected_ids]
+    def _summary(self):
+        rows=[f"**{i}.** {discord.utils.escape_markdown(x['name'])}" for i,x in enumerate(self._ordered(),1)]
+        return (f"Select 1–{R2V_IMAGE_LIMITS[self.model_key]} images. Numbering follows this displayed order.\n\n"
+                + ("\n".join(rows) if rows else "No images selected yet."))
+    async def _select(self, interaction):
+        page_ids={int(x["image_id"]) for x in self.images[self.page*25:(self.page+1)*25]}
+        self.selected_ids.difference_update(page_ids)
+        self.selected_ids.update(int(v) for v in interaction.data.get("values",[]))
+        self._build()
+        await interaction.response.edit_message(content=self._summary(), view=self)
+    async def _confirm(self, interaction):
+        selected=self._ordered()
+        if not selected or len(selected)>R2V_IMAGE_LIMITS[self.model_key]:
+            await interaction.response.send_message("Select a valid number of images first.",ephemeral=True); return
+        await interaction.response.send_modal(R2VModal(self.cog,self.model_key,selected))
+    async def _previous(self, interaction):
+        self.page-=1; self._build()
+        await interaction.response.edit_message(content=self._summary(),view=self)
+    async def _next(self, interaction):
+        self.page+=1; self._build()
+        await interaction.response.edit_message(content=self._summary(),view=self)
+
+
+class R2VLibraryManageView(discord.ui.View):
+    def __init__(self, *, cog, owner_id, guild_id, images, page=0):
+        super().__init__(timeout=300)
+        self.cog,self.owner_id,self.guild_id,self.images=cog,owner_id,guild_id,images
+        self.page=max(0,min(page,max(0,(len(images)-1)//25)))
+        self.selected_id=None
+        self._build()
+    def _build(self):
+        self.clear_items()
+        page_items=self.images[self.page*25:(self.page+1)*25]
+        options=[discord.SelectOption(label=str(x["name"])[:100],value=str(x["image_id"])) for x in page_items]
+        if options:
+            select=discord.ui.Select(placeholder="Choose image to preview/edit/delete",min_values=1,max_values=1,options=options)
+            select.callback=self._select; self.add_item(select)
+        if self.page:
+            b=discord.ui.Button(label="Previous",style=discord.ButtonStyle.secondary)
+            b.callback=self._previous; self.add_item(b)
+        if (self.page+1)*25<len(self.images):
+            b=discord.ui.Button(label="Next",style=discord.ButtonStyle.secondary)
+            b.callback=self._next; self.add_item(b)
+        self.edit_btn=discord.ui.Button(label="Edit selected",style=discord.ButtonStyle.primary,disabled=self.selected_id is None)
+        self.edit_btn.callback=self._edit; self.add_item(self.edit_btn)
+        self.del_btn=discord.ui.Button(label="Delete selected",style=discord.ButtonStyle.danger,disabled=self.selected_id is None)
+        self.del_btn.callback=self._delete; self.add_item(self.del_btn)
+    async def interaction_check(self, interaction):
+        if interaction.user.id!=self.owner_id:
+            await interaction.response.send_message("This library belongs to another user.",ephemeral=True); return False
+        return True
+    async def _select(self,interaction):
+        self.selected_id=int(interaction.data["values"][0])
+        self._build()
+        item=next(x for x in self.images if int(x["image_id"])==self.selected_id)
+        embed=discord.Embed(title=item["name"],description=f"Library entry `{self.selected_id}`")
+        embed.set_image(url=item["source_url"])
+        await interaction.response.edit_message(embed=embed,view=self)
+    async def _edit(self,interaction):
+        item=next((x for x in self.images if int(x["image_id"])==self.selected_id),None)
+        if item: await interaction.response.send_modal(R2VLibraryImageModal(cog=self.cog,image=item))
+        else: await interaction.response.send_message("Image not found.",ephemeral=True)
+    async def _delete(self,interaction):
+        ok=await self.cog.r2v_projects.delete_library_image(self.guild_id,self.owner_id,self.selected_id)
+        self.images=await self.cog.r2v_projects.list_library_images(self.guild_id,self.owner_id)
+        self.selected_id=None
+        self.page=min(self.page,max(0,(len(self.images)-1)//25))
+        self._build()
+        await interaction.response.edit_message(content="Image deleted." if ok else "Image not found.",embed=None,view=self)
+    async def _previous(self,interaction):
+        self.page-=1; self.selected_id=None; self._build()
+        await interaction.response.edit_message(content="R2V image library",embed=None,view=self)
+    async def _next(self,interaction):
+        self.page+=1; self.selected_id=None; self._build()
+        await interaction.response.edit_message(content="R2V image library",embed=None,view=self)
 # ============ COG ============
 class VeniceVideoCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -1287,7 +1415,42 @@ class VeniceVideoCog(commands.Cog):
         if model.value not in R2V_MODELS:
             await send_ephemeral(interaction, "❌ Unknown R2V model selection.")
             return
-        await interaction.response.send_modal(R2VModal(self, model.value))
+        images = await self.r2v_projects.list_library_images(interaction.guild.id, interaction.user.id)
+        if not images:
+            await interaction.response.send_message(
+                "Your R2V image library is empty. Add images first with `/r2v_image_add`.",
+                ephemeral=True)
+            return
+        view = R2VImageSelectionView(
+            cog=self, owner_id=interaction.user.id, guild_id=interaction.guild.id,
+            model_key=model.value, images=images)
+        await interaction.response.send_message(
+            view._summary() + "\\n\\nSelect the references for this render:",
+            ephemeral=True, view=view)
+
+    @app_commands.command(name="r2v_image_add", description="Add an image URL to your personal R2V library.")
+    async def r2v_image_add(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            await send_ephemeral(interaction, "Use this command inside the server.")
+            return
+        await interaction.response.send_modal(R2VLibraryImageModal(cog=self))
+
+    @app_commands.command(name="r2v_image_library", description="Manage your saved R2V reference images.")
+    async def r2v_image_library(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            await send_ephemeral(interaction, "Use this command inside the server.")
+            return
+        images = await self.r2v_projects.list_library_images(interaction.guild.id, interaction.user.id)
+        if not images:
+            await interaction.response.send_message(
+                "Your R2V image library is empty. Use `/r2v_image_add` to add your first image.",
+                ephemeral=True)
+            return
+        view = R2VLibraryManageView(
+            cog=self, owner_id=interaction.user.id, guild_id=interaction.guild.id, images=images)
+        await interaction.response.send_message(
+            f"**Your R2V image library** · {len(images)} image(s)\\nChoose an entry to preview, edit or delete.",
+            ephemeral=True, view=view)
 
     async def _download_r2v_url(self, url: str, *, role: str) -> tuple[bytes, str]:
         """Fetch a public direct media URL with size, scheme and SSRF checks."""
@@ -1335,6 +1498,7 @@ class VeniceVideoCog(commands.Cog):
     async def _process_r2v_submission(
         self, interaction: discord.Interaction, model_key: str, prompt: str, aspect_value: str,
         duration: int, resolution: str, image_urls: list[str], audio_url: Optional[str] = None,
+        library_images: Optional[list[dict[str, Any]]] = None,
     ):
         spec = R2V_MODELS[model_key]
         model_id = spec["id"]
@@ -1387,8 +1551,14 @@ class VeniceVideoCog(commands.Cog):
                 model_key=model_key, model_id=model_id, prompt=final_prompt,
                 aspect_value=aspect_value, duration=duration, resolution=resolution,
             )
+            library_images = list(library_images or [])
             for position, url in enumerate(image_urls, 1):
-                await self.r2v_projects.save_reference(project_id, position, "image", url)
+                item = library_images[position - 1] if position <= len(library_images) else {}
+                await self.r2v_projects.save_reference(
+                    project_id, position, "image", url,
+                    library_image_id=int(item["image_id"]) if item.get("image_id") else None,
+                    label=str(item.get("name") or f"Image {position}"),
+                )
             if audio_url:
                 await self.r2v_projects.save_reference(project_id, len(image_urls) + 1, "audio", audio_url)
             await self.r2v_projects.update_status(project_id, "ready")

@@ -788,12 +788,45 @@ class R2VProjectStore:
                     UNIQUE(project_id, position)
                 );
 
+                CREATE TABLE IF NOT EXISTS r2v_image_library (
+                    image_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(guild_id, user_id, name COLLATE NOCASE)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_r2v_library_owner
+                    ON r2v_image_library(guild_id, user_id, image_id DESC);
+
+                CREATE TABLE IF NOT EXISTS r2v_image_library (
+                    image_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(guild_id, user_id, name COLLATE NOCASE)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_r2v_library_owner
+                    ON r2v_image_library(guild_id, user_id, image_id ASC);
+
                 CREATE INDEX IF NOT EXISTS idx_r2v_projects_owner
                     ON r2v_projects(guild_id, user_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_r2v_projects_status
                     ON r2v_projects(status, updated_at DESC);
                 """
             )
+            ref_columns = {row["name"] for row in db.execute("PRAGMA table_info(r2v_references)").fetchall()}
+            if "library_image_id" not in ref_columns:
+                db.execute("ALTER TABLE r2v_references ADD COLUMN library_image_id INTEGER")
+            if "label" not in ref_columns:
+                db.execute("ALTER TABLE r2v_references ADD COLUMN label TEXT")
         logger.info("R2V project store ready: %s", self.base_dir)
 
     async def initialize(self) -> None:
@@ -897,6 +930,7 @@ class R2VProjectStore:
 
     def _save_reference_sync(
         self, project_id: str, position: int, role: str, source_url: str,
+        library_image_id: Optional[int] = None, label: Optional[str] = None,
     ) -> None:
         import time as _time
         if role not in {"image", "audio"}:
@@ -904,20 +938,109 @@ class R2VProjectStore:
         with self._database() as db:
             db.execute(
                 """INSERT INTO r2v_references
-                   (project_id, position, role, source_url, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (project_id, int(position), role, str(source_url), _time.time()),
+                   (project_id, position, role, source_url, created_at, library_image_id, label)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (project_id, int(position), role, str(source_url), _time.time(),
+                 library_image_id, label),
             )
             db.execute("UPDATE r2v_projects SET updated_at=? WHERE project_id=?",
                        (_time.time(), project_id))
 
     async def save_reference(
         self, project_id: str, position: int, role: str, source_url: str,
+        library_image_id: Optional[int] = None, label: Optional[str] = None,
     ) -> None:
         await self.initialize()
         async with self.lock:
             await asyncio.to_thread(
                 self._save_reference_sync, project_id, position, role, source_url,
+                library_image_id, label,
+            )
+
+    # ---------- personal R2V image library ----------
+    def _add_library_image_sync(self, guild_id: int, user_id: int, name: str, source_url: str) -> int:
+        import time as _time
+        with self._database() as db:
+            cur = db.execute(
+                """INSERT INTO r2v_image_library
+                   (guild_id, user_id, name, source_url, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (int(guild_id), int(user_id), str(name).strip(), str(source_url).strip(),
+                 _time.time(), _time.time()),
+            )
+            return int(cur.lastrowid)
+
+    async def add_library_image(self, guild_id: int, user_id: int, name: str, source_url: str) -> int:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(
+                self._add_library_image_sync, guild_id, user_id, name, source_url
+            )
+
+    def _list_library_images_sync(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        with self._database() as db:
+            rows = db.execute(
+                """SELECT * FROM r2v_image_library
+                   WHERE guild_id=? AND user_id=? ORDER BY image_id ASC""",
+                (int(guild_id), int(user_id)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def list_library_images(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(self._list_library_images_sync, guild_id, user_id)
+
+    def _get_library_image_sync(self, guild_id: int, user_id: int, image_id: int):
+        with self._database() as db:
+            row = db.execute(
+                """SELECT * FROM r2v_image_library
+                   WHERE guild_id=? AND user_id=? AND image_id=?""",
+                (int(guild_id), int(user_id), int(image_id)),
+            ).fetchone()
+            return dict(row) if row else None
+
+    async def get_library_image(self, guild_id: int, user_id: int, image_id: int):
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(
+                self._get_library_image_sync, guild_id, user_id, image_id
+            )
+
+    def _update_library_image_sync(self, guild_id: int, user_id: int, image_id: int,
+                                   name: str, source_url: str) -> bool:
+        import time as _time
+        with self._database() as db:
+            cur = db.execute(
+                """UPDATE r2v_image_library SET name=?, source_url=?, updated_at=?
+                   WHERE guild_id=? AND user_id=? AND image_id=?""",
+                (str(name).strip(), str(source_url).strip(), _time.time(),
+                 int(guild_id), int(user_id), int(image_id)),
+            )
+            return cur.rowcount == 1
+
+    async def update_library_image(self, guild_id: int, user_id: int, image_id: int,
+                                   name: str, source_url: str) -> bool:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(
+                self._update_library_image_sync, guild_id, user_id, image_id, name, source_url
+            )
+
+    def _delete_library_image_sync(self, guild_id: int, user_id: int, image_id: int) -> bool:
+        with self._database() as db:
+            cur = db.execute(
+                """DELETE FROM r2v_image_library
+                   WHERE guild_id=? AND user_id=? AND image_id=?""",
+                (int(guild_id), int(user_id), int(image_id)),
+            )
+            return cur.rowcount == 1
+
+    async def delete_library_image(self, guild_id: int, user_id: int, image_id: int) -> bool:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(
+                self._delete_library_image_sync, guild_id, user_id, image_id
             )
 
     def _list_projects_sync(self, guild_id: int, user_id: int, limit: int = 20) -> list[dict[str, Any]]:
