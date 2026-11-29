@@ -186,52 +186,108 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 
 
 
-# discord.py 2.7+ provides native multi-file upload components in modals.
+# discord.py 2.7+ provides native upload components in modals.
+# The model is selected by the slash command first. The following modal keeps
+# prompt, images, optional audio, duration and aspect ratio together.
 if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
     class R2VModal(discord.ui.Modal):
-        def __init__(self, cog, model_key: str, prompt_file=None):
+        def __init__(self, cog, model_key: str):
             spec = R2V_MODELS[model_key]
             super().__init__(title=f"{spec['label']} · R2V Setup", timeout=300)
             self.cog = cog
             self.model_key = model_key
-            self.prompt_file = prompt_file
 
             self.prompt_input = discord.ui.TextInput(
-                label="Prompt", style=discord.TextStyle.paragraph, required=False, max_length=4000,
-                placeholder="Describe the clip. Reference files as @Image1…@Image5 and, if supported, @Audio1.",
+                label="Video prompt",
+                style=discord.TextStyle.paragraph,
+                required=True,
+                max_length=min(4000, int(spec["prompt_limit"])),
+                placeholder="Describe the scene, motion and camera. Use @Image1…@Image5 for references.",
             )
-            aspect_options = [
-                discord.SelectOption(label=("16:9 · Landscape (default)" if a == "16:9" else ("Adaptive · Follow references" if a == "adaptive" else a)), value=a, default=(a == "16:9"))
-                for a in spec["aspects"]
-            ]
-            self.aspect_select = discord.ui.Select(placeholder="Aspect ratio · Default 16:9", min_values=1, max_values=1, options=aspect_options)
+            self.image_upload = discord.ui.FileUpload(
+                custom_id="r2v_reference_images",
+                required=True,
+                min_values=1,
+                max_values=R2V_MAX_IMAGES,
+            )
+            self.audio_upload = None
+            if spec.get("audio"):
+                self.audio_upload = discord.ui.FileUpload(
+                    custom_id="r2v_reference_audio",
+                    required=False,
+                    min_values=0,
+                    max_values=1,
+                )
+
+            default_aspect = spec.get("default_aspect", "16:9")
+            self.aspect_select = discord.ui.Select(
+                placeholder="Aspect ratio",
+                min_values=1,
+                max_values=1,
+                options=[
+                    discord.SelectOption(
+                        label=("Adaptive · Follow references" if a == "adaptive" else a),
+                        value=a,
+                        default=(a == default_aspect),
+                    )
+                    for a in spec["aspects"]
+                ],
+            )
+            default_duration = 5 if 5 in spec["durations"] else spec["durations"][0]
             self.duration_select = discord.ui.Select(
-                placeholder="Duration", min_values=1, max_values=1,
-                options=[discord.SelectOption(label=f"{d} seconds", value=str(d), default=(d == (5 if 5 in spec["durations"] else spec["durations"][0]))) for d in spec["durations"]],
+                placeholder="Clip duration",
+                min_values=1,
+                max_values=1,
+                options=[
+                    discord.SelectOption(
+                        label=f"{d} seconds",
+                        value=str(d),
+                        default=(d == default_duration),
+                    )
+                    for d in spec["durations"]
+                ],
             )
-            self.resolution_select = discord.ui.Select(
-                placeholder="Resolution", min_values=1, max_values=1,
-                options=[discord.SelectOption(label=(r.upper() if r == "4k" else r), value=r, default=(r == spec["default_resolution"])) for r in spec["resolutions"]],
-            )
-            self.media_upload = discord.ui.FileUpload(
-                custom_id="r2v_media_files", required=True, min_values=1,
-                max_values=(R2V_MAX_IMAGES + 1 if spec["audio"] else R2V_MAX_IMAGES),
-            )
-            self.add_item(discord.ui.Label(text="Video prompt", description=f"Up to 4,000 characters here. Attach a .txt file for up to {spec['prompt_limit']:,} total.", component=self.prompt_input))
-            self.add_item(discord.ui.Label(text="Aspect ratio", description="16:9 is preselected. Only ratios supported by this model are shown.", component=self.aspect_select))
-            self.add_item(discord.ui.Label(text="Duration", description="Only durations supported by this model are shown.", component=self.duration_select))
-            self.add_item(discord.ui.Label(text="Resolution", description=("Fixed at 768P for MiniMax H3 Chili." if model_key == "minimax" else "Choose the output resolution."), component=self.resolution_select))
-            media_note = "Upload 1–5 images plus optional audio. Order sets @Image1–@Image5 and @Audio1." if spec["audio"] else "Upload 1–5 reference images. Audio input is unavailable for WAN 3.0."
-            self.add_item(discord.ui.Label(text="Reference media", description=media_note, component=self.media_upload))
+
+            self.add_item(discord.ui.Label(
+                text="1 · Prompt",
+                description=f"Up to {min(4000, int(spec['prompt_limit'])):,} characters.",
+                component=self.prompt_input,
+            ))
+            self.add_item(discord.ui.Label(
+                text="2 · Reference images",
+                description="Upload 1–5 images. Their upload order defines @Image1 to @Image5.",
+                component=self.image_upload,
+            ))
+            if self.audio_upload is not None:
+                self.add_item(discord.ui.Label(
+                    text="3 · Audio reference",
+                    description="Optional: upload one MP3 or WAV file. It will be referenced as @Audio1.",
+                    component=self.audio_upload,
+                ))
+            self.add_item(discord.ui.Label(
+                text="4 · Aspect ratio",
+                description="Only aspect ratios supported by this model are shown.",
+                component=self.aspect_select,
+            ))
+            self.add_item(discord.ui.Label(
+                text="5 · Duration",
+                description="Only durations supported by this model are shown.",
+                component=self.duration_select,
+            ))
 
         async def on_submit(self, interaction: discord.Interaction):
+            media_attachments = list(self.image_upload.values)
+            if self.audio_upload is not None:
+                media_attachments.extend(list(self.audio_upload.values))
             await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._process_r2v_submission(
-                interaction=interaction, model_key=self.model_key, prompt=str(self.prompt_input.value or ""),
-                aspect_value=self.aspect_select.values[0] if self.aspect_select.values else "16:9",
-                duration=int(self.duration_select.values[0]) if self.duration_select.values else 5,
-                resolution=self.resolution_select.values[0] if self.resolution_select.values else R2V_MODELS[self.model_key]["default_resolution"],
-                media_attachments=list(self.media_upload.values), prompt_file=self.prompt_file,
+                interaction=interaction,
+                model_key=self.model_key,
+                prompt=str(self.prompt_input.value or ""),
+                aspect_value=self.aspect_select.values[0] if self.aspect_select.values else R2V_MODELS[self.model_key].get("default_aspect", "16:9"),
+                duration=int(self.duration_select.values[0]) if self.duration_select.values else (5 if 5 in R2V_MODELS[self.model_key]["durations"] else R2V_MODELS[self.model_key]["durations"][0]),
+                resolution=R2V_MODELS[self.model_key]["default_resolution"],
+                media_attachments=media_attachments,
             )
 else:
     R2VModal = None
@@ -1188,12 +1244,10 @@ class VeniceVideoCog(commands.Cog):
     )
     @app_commands.describe(
         model="Choose the reference-to-video model first.",
-        prompt_file="Optional UTF-8 .txt prompt file for prompts longer than the form field.",
     )
     @app_commands.choices(model=R2V_MODEL_CHOICES)
     async def r2v(
         self, interaction: discord.Interaction, model: app_commands.Choice[str],
-        prompt_file: Optional[discord.Attachment] = None,
     ):
         member = interaction.user
         if not interaction.guild or not isinstance(member, discord.Member):
@@ -1211,15 +1265,11 @@ class VeniceVideoCog(commands.Cog):
         if model.value not in R2V_MODELS:
             await send_ephemeral(interaction, "❌ Unknown R2V model selection.")
             return
-        if prompt_file is not None and not (prompt_file.filename or "").lower().endswith(".txt"):
-            await send_ephemeral(interaction, "❌ `prompt_file` must be a `.txt` file.")
-            return
-        await interaction.response.send_modal(R2VModal(self, model.value, prompt_file=prompt_file))
+        await interaction.response.send_modal(R2VModal(self, model.value))
 
     async def _process_r2v_submission(
         self, interaction: discord.Interaction, model_key: str, prompt: str, aspect_value: str,
         duration: int, resolution: str, media_attachments: list[discord.Attachment],
-        prompt_file: Optional[discord.Attachment],
     ):
         spec = R2V_MODELS[model_key]
         model_id = spec["id"]
@@ -1231,24 +1281,9 @@ class VeniceVideoCog(commands.Cog):
             await send_video_role_locked(interaction)
             return
 
-        prompt_parts = [(prompt or "").strip()] if (prompt or "").strip() else []
-        if prompt_file is not None:
-            if int(prompt_file.size or 0) > 128 * 1024:
-                await send_ephemeral(interaction, "❌ The `.txt` prompt file must be 128 KB or smaller.")
-                return
-            try:
-                prompt_text = (await prompt_file.read()).decode("utf-8-sig").strip()
-            except UnicodeDecodeError:
-                await send_ephemeral(interaction, "❌ The prompt file must be UTF-8 encoded.")
-                return
-            except Exception as exc:
-                await send_ephemeral(interaction, f"❌ Could not read the prompt file: {exc}")
-                return
-            if prompt_text:
-                prompt_parts.append(prompt_text)
-        final_prompt = "\n".join(prompt_parts).strip()
+        final_prompt = (prompt or "").strip()
         if not final_prompt:
-            await send_ephemeral(interaction, "❌ Please enter a prompt or attach a `.txt` prompt file.")
+            await send_ephemeral(interaction, "❌ Please enter a video prompt.")
             return
         if len(final_prompt) > spec["prompt_limit"]:
             await send_ephemeral(interaction, f"❌ Prompt is {len(final_prompt):,} characters. Maximum for {spec['label']} is {spec['prompt_limit']:,}.")
@@ -1257,7 +1292,7 @@ class VeniceVideoCog(commands.Cog):
             await send_ephemeral(interaction, "❌ Please upload at least one reference image.")
             return
         if len(media_attachments) > R2V_MAX_IMAGES + 1:
-            await send_ephemeral(interaction, "❌ Upload up to five images and one audio file in the same picker.")
+            await send_ephemeral(interaction, "❌ Upload up to five images and one audio file.")
             return
         if aspect_value not in spec["aspects"]:
             await send_ephemeral(interaction, f"❌ Aspect ratio {aspect_value} is not supported by {spec['label']}.")
@@ -1269,7 +1304,7 @@ class VeniceVideoCog(commands.Cog):
             await send_ephemeral(interaction, f"❌ Resolution {resolution} is not supported by {spec['label']}.")
             return
         if sum(int(a.size or 0) for a in media_attachments) > R2V_MAX_TOTAL_UPLOAD_BYTES:
-            await send_ephemeral(interaction, "❌ Combined media uploads exceed the 40 MB limit.")
+            await send_ephemeral(interaction, "❌ Combined media uploads exceed the 24 MB limit.")
             return
 
         image_data_urls: list[str] = []
