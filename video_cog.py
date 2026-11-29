@@ -1,8 +1,10 @@
 # video_cog.py
 import asyncio
+import base64
 import contextlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import uuid
@@ -12,6 +14,7 @@ from typing import Any, Optional
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
@@ -82,6 +85,22 @@ VENICE_VIDEO_RETRIEVE_URL = os.getenv("VENICE_VIDEO_RETRIEVE_URL")
 VENICE_VIDEO_RESOLUTION_FALLBACK = os.getenv("VENICE_VIDEO_RESOLUTION", "720p")
 VENICE_VIDEO_I2V_MODEL_DEFAULT = os.getenv("VENICE_VIDEO_I2V_MODEL", DEFAULT_VIDEO_MODEL)
 
+# MiniMax H3 Chili is exposed only through the dedicated /minimax R2V command.
+MINIMAX_H3_CHILI_R2V_MODEL = "minimax-h3-chili-reference-to-video"
+MINIMAX_H3_CHILI_RESOLUTION = "768P"
+MINIMAX_MAX_PROMPT_CHARS = 7000
+MINIMAX_MAX_IMAGES = 5
+MINIMAX_MAX_TOTAL_UPLOAD_BYTES = 40 * 1024 * 1024
+MINIMAX_ASPECT_CHOICES = [
+    app_commands.Choice(name="Adaptive (provider default)", value="adaptive"),
+    app_commands.Choice(name="16:9", value="16:9"),
+    app_commands.Choice(name="21:9", value="21:9"),
+    app_commands.Choice(name="4:3", value="4:3"),
+    app_commands.Choice(name="1:1", value="1:1"),
+    app_commands.Choice(name="3:4", value="3:4"),
+    app_commands.Choice(name="9:16", value="9:16"),
+]
+
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
 
 # ============ SETTINGS ============
@@ -138,6 +157,8 @@ def _extract_queue_id(payload: Any) -> Optional[str]:
 
 
 def _resolution_for_model(model_id: str) -> str:
+    if model_id == MINIMAX_H3_CHILI_R2V_MODEL:
+        return MINIMAX_H3_CHILI_RESOLUTION
     return get_model_resolution(model_id) or VENICE_VIDEO_RESOLUTION_FALLBACK
 
 
@@ -271,6 +292,9 @@ class VeniceVideoCog(commands.Cog):
         self, user: discord.abc.User, prompt: str, percent: int,
         elapsed_sec: int, stage_text: str, quota: dict[str, int], model_id: str,
     ) -> discord.Embed:
+        display_label = ("MiniMax H3 Chili R2V"
+                         if model_id == MINIMAX_H3_CHILI_R2V_MODEL
+                         else get_model_label(model_id))
         return build_progress_embed(
             title=PROGRESS_EMBED_TITLE,
             color=discord.Color.purple(),
@@ -281,7 +305,7 @@ class VeniceVideoCog(commands.Cog):
             quota_name="Quota (24h)",
             quota_state=quota,
             quota_unit="s",
-            footer=(f"🎞️ {get_model_label(model_id)} "
+            footer=(f"🎞️ {display_label} "
                     f"• 📺 {_resolution_for_model(model_id)}"),
         )
 
@@ -295,8 +319,11 @@ class VeniceVideoCog(commands.Cog):
                         inline=False)
         if note:
             embed.add_field(name="Note", value=note, inline=False)
+        display_label = ("MiniMax H3 Chili R2V"
+                         if model_id == MINIMAX_H3_CHILI_R2V_MODEL
+                         else get_model_label(model_id))
         embed.set_footer(
-            text=(f"🎞️ {get_model_label(model_id)} "
+            text=(f"🎞️ {display_label} "
                   f"• 📺 {_resolution_for_model(model_id)} • ⏱️ {seconds}s"),
             icon_url=guild_icon_url,
         )
@@ -439,9 +466,12 @@ class VeniceVideoCog(commands.Cog):
         request_id = uuid.uuid4().hex[:8]
         resolution = _resolution_for_model(model_id)
 
+        prompt_limit = (MINIMAX_MAX_PROMPT_CHARS
+                        if model_id == MINIMAX_H3_CHILI_R2V_MODEL
+                        else get_model_prompt_limit(model_id))
         base_payload: dict[str, Any] = {
             "model": model_id,
-            "prompt": trim(prompt, get_model_prompt_limit(model_id)),
+            "prompt": trim(prompt, prompt_limit),
             "resolution": resolution,
             "duration": f"{seconds}s",
         }
@@ -1070,6 +1100,191 @@ class VeniceVideoCog(commands.Cog):
             target_channel=target_channel,
             image_variants=None,
             kind="text_video",
+        )
+
+    # ---------- MiniMax H3 Chili: reference-to-video only ----------
+    @staticmethod
+    def _minimax_audio_data_url(binary: bytes, mime: str) -> str:
+        encoded = base64.b64encode(binary).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+
+    @staticmethod
+    def _minimax_attachment_mime(attachment: discord.Attachment) -> str:
+        if attachment.content_type:
+            return attachment.content_type.split(";", 1)[0].strip().lower()
+        guessed, _ = mimetypes.guess_type(attachment.filename)
+        return (guessed or "application/octet-stream").lower()
+
+    @staticmethod
+    def _minimax_image_mime(binary: bytes) -> Optional[str]:
+        if binary.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if binary.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if binary[:4] == b"RIFF" and binary[8:12] == b"WEBP":
+            return "image/webp"
+        if binary.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        return None
+
+    @app_commands.command(
+        name="minimax",
+        description="Create a MiniMax H3 Chili video from reference images and optional audio.",
+    )
+    @app_commands.describe(
+        prompt="Video prompt (up to 6,000 characters; use a .txt file for longer prompts).",
+        aspect="Adaptive follows the references; otherwise choose the output ratio.",
+        duration="Video length in seconds (4 to 15).",
+        image1="Reference image 1, address it in the prompt as @Image1.",
+        image2="Reference image 2, address it in the prompt as @Image2.",
+        image3="Reference image 3, address it in the prompt as @Image3.",
+        image4="Reference image 4, address it in the prompt as @Image4.",
+        image5="Reference image 5, address it in the prompt as @Image5.",
+        audio="Optional audio reference, address it in the prompt as @Audio1.",
+        prompt_file="Optional UTF-8 .txt file to extend the prompt up to 7,000 characters.",
+    )
+    @app_commands.choices(aspect=MINIMAX_ASPECT_CHOICES)
+    async def minimax(
+        self,
+        interaction: discord.Interaction,
+        aspect: app_commands.Choice[str],
+        prompt: str = "",
+        duration: app_commands.Range[int, 4, 15] = 5,
+        image1: Optional[discord.Attachment] = None,
+        image2: Optional[discord.Attachment] = None,
+        image3: Optional[discord.Attachment] = None,
+        image4: Optional[discord.Attachment] = None,
+        image5: Optional[discord.Attachment] = None,
+        audio: Optional[discord.Attachment] = None,
+        prompt_file: Optional[discord.Attachment] = None,
+    ):
+        member = interaction.user
+        if not interaction.guild or not isinstance(member, discord.Member):
+            await send_ephemeral(interaction, "❌ `/minimax` can only be used inside the server.")
+            return
+        if not has_video_access(member):
+            await send_video_role_locked(interaction)
+            return
+        if not VENICE_API_KEY or not VENICE_VIDEO_QUEUE_URL or not VENICE_VIDEO_RETRIEVE_URL:
+            await send_ephemeral(
+                interaction,
+                "❌ Venice video API configuration is incomplete. Check the API key and queue/retrieve URLs.",
+            )
+            return
+
+        # Defer early: downloading references can take longer than Discord's
+        # three-second initial interaction deadline.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        prompt_parts = [(prompt or "").strip()] if (prompt or "").strip() else []
+        if prompt_file is not None:
+            if not prompt_file.filename.lower().endswith(".txt"):
+                await send_ephemeral(interaction, "❌ `prompt_file` must be a `.txt` file.")
+                return
+            try:
+                prompt_text = (await prompt_file.read()).decode("utf-8-sig").strip()
+            except UnicodeDecodeError:
+                await send_ephemeral(interaction, "❌ The prompt file must be UTF-8 encoded.")
+                return
+            except Exception as exc:
+                await send_ephemeral(interaction, f"❌ Could not read the prompt file: {exc}")
+                return
+            if prompt_text:
+                prompt_parts.append(prompt_text)
+
+        final_prompt = "\n".join(prompt_parts).strip()
+        if not final_prompt:
+            await send_ephemeral(interaction, "❌ Please enter a prompt or attach a `.txt` prompt file.")
+            return
+        if len(final_prompt) > MINIMAX_MAX_PROMPT_CHARS:
+            await send_ephemeral(
+                interaction,
+                f"❌ Prompt is {len(final_prompt):,} characters. Maximum is {MINIMAX_MAX_PROMPT_CHARS:,}.",
+            )
+            return
+
+        image_attachments = [a for a in (image1, image2, image3, image4, image5) if a is not None]
+        if not image_attachments:
+            await send_ephemeral(interaction, "❌ At least one reference image is required. This command is R2V, not text-to-video.")
+            return
+        if len(image_attachments) > MINIMAX_MAX_IMAGES:
+            await send_ephemeral(interaction, "❌ You can attach at most five reference images.")
+            return
+
+        aspect_value = aspect.value
+        allowed_aspects = {"adaptive", "16:9", "21:9", "4:3", "1:1", "3:4", "9:16"}
+        if aspect_value not in allowed_aspects:
+            await send_ephemeral(interaction, "❌ Unsupported aspect ratio.")
+            return
+
+        all_media = image_attachments + ([audio] if audio else [])
+        if sum(int(a.size or 0) for a in all_media) > MINIMAX_MAX_TOTAL_UPLOAD_BYTES:
+            await send_ephemeral(interaction, "❌ Combined image/audio uploads exceed the 40 MB limit.")
+            return
+
+        image_data_urls: list[str] = []
+        for index, attachment in enumerate(image_attachments, start=1):
+            filename = (attachment.filename or "").lower()
+            mime_hint = self._minimax_attachment_mime(attachment)
+            if not (mime_hint.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))):
+                await send_ephemeral(interaction, f"❌ `{attachment.filename}` is not an image.")
+                return
+            try:
+                raw = await attachment.read()
+            except Exception as exc:
+                await send_ephemeral(interaction, f"❌ Could not download `{attachment.filename}`: {exc}")
+                return
+            detected_mime = self._minimax_image_mime(raw)
+            if not detected_mime:
+                await send_ephemeral(interaction, f"❌ `{attachment.filename}` is not a supported PNG, JPEG, WebP or GIF image.")
+                return
+            # The shared helper creates the correct image/* data URL.
+            image_data_urls.append(bytes_to_data_url(raw))
+
+        audio_data_url = None
+        if audio is not None:
+            audio_mime = self._minimax_attachment_mime(audio)
+            audio_ext_ok = (audio.filename or "").lower().endswith((".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"))
+            if not (audio_mime.startswith("audio/") or audio_ext_ok):
+                await send_ephemeral(interaction, "❌ Audio must be MP3, WAV, M4A, AAC, OGG or FLAC.")
+                return
+            try:
+                audio_bytes = await audio.read()
+            except Exception as exc:
+                await send_ephemeral(interaction, f"❌ Could not download audio `{audio.filename}`: {exc}")
+                return
+            if not audio_bytes:
+                await send_ephemeral(interaction, "❌ The audio reference is empty.")
+                return
+            if audio_mime == "application/octet-stream":
+                guessed, _ = mimetypes.guess_type(audio.filename)
+                audio_mime = guessed or "audio/mpeg"
+            audio_data_url = self._minimax_audio_data_url(audio_bytes, audio_mime)
+
+        # The images and audio are combined into ONE queue variant. In the
+        # shared render pipeline, variants are alternatives, not separate refs.
+        reference_payload: dict[str, Any] = {"reference_image_urls": image_data_urls}
+        if audio_data_url:
+            reference_payload["reference_audio_urls"] = [audio_data_url]
+
+        if interaction.channel is None:
+            await send_ephemeral(interaction, "❌ Could not determine the channel for the video result.")
+            return
+
+        logger.info(
+            "MiniMax R2V | user=%s images=%s audio=%s duration=%ss aspect=%s",
+            member.id, len(image_data_urls), bool(audio_data_url), duration, aspect_value,
+        )
+
+        await self._run_render(
+            interaction=interaction,
+            model_id=MINIMAX_H3_CHILI_R2V_MODEL,
+            prompt=final_prompt,
+            seconds=int(duration),
+            aspect_value=None if aspect_value == "adaptive" else aspect_value,
+            target_channel=interaction.channel,
+            image_variants=[reference_payload],
+            kind="video",
         )
 
     async def _cleanup_user_ephemerals_delayed(
