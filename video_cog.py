@@ -3,6 +3,9 @@ import asyncio
 import base64
 import contextlib
 import json
+import ipaddress
+import socket
+from urllib.parse import urlparse
 import logging
 import mimetypes
 import os
@@ -198,304 +201,113 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 # prompt, images, optional audio, duration and aspect ratio together.
 # Resolution is selected immediately after the modal for models that support
 # multiple resolutions, because Discord modals allow at most five components.
-if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
+if hasattr(discord.ui, "Label"):
     class R2VModal(discord.ui.Modal):
         def __init__(self, cog, model_key: str):
             spec = R2V_MODELS[model_key]
             super().__init__(title=f"{spec['label']} · R2V Setup", timeout=300)
             self.cog = cog
             self.model_key = model_key
-
-            image_limit = R2V_IMAGE_LIMITS[model_key]
+            limit = R2V_IMAGE_LIMITS[model_key]
             self.prompt_input = discord.ui.TextInput(
-                style=discord.TextStyle.paragraph,
-                required=True,
+                style=discord.TextStyle.paragraph, required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
-                placeholder=f"Describe the scene, motion and camera. Use @Image1…@Image{image_limit} for references.",
+                placeholder=f"Describe scene, motion and camera. Use @Image1…@Image{limit}.",
             )
-            self.image_upload = discord.ui.FileUpload(
-                custom_id="r2v_reference_images",
-                required=True,
-                min_values=1,
-                max_values=min(image_limit, 10),
+            self.image_urls_input = discord.ui.TextInput(
+                style=discord.TextStyle.paragraph, required=True, max_length=4000,
+                placeholder="https://…/image1.jpg\nhttps://…/image2.png",
             )
-            self.audio_upload = None
+            self.audio_url_input = None
             if spec.get("audio"):
-                self.audio_upload = discord.ui.FileUpload(
-                    custom_id="r2v_reference_audio",
-                    required=False,
-                    min_values=0,
-                    max_values=1,
+                self.audio_url_input = discord.ui.TextInput(
+                    style=discord.TextStyle.short, required=False, max_length=1000,
+                    placeholder="Optional direct MP3/WAV URL",
                 )
-
-            default_aspect = spec.get("default_aspect", "16:9")
             self.aspect_select = discord.ui.Select(
-                placeholder="Aspect ratio",
-                min_values=1,
-                max_values=1,
-                options=[
-                    discord.SelectOption(
-                        label=("Adaptive · Follow references" if a == "adaptive" else a),
-                        value=a,
-                        default=(a == default_aspect),
-                    )
-                    for a in spec["aspects"]
-                ],
+                placeholder="Aspect ratio", min_values=1, max_values=1,
+                options=[discord.SelectOption(
+                    label=("Adaptive · Follow references" if a == "adaptive" else a),
+                    value=a, default=(a == spec.get("default_aspect", "16:9")),
+                ) for a in spec["aspects"]],
             )
             default_duration = 5 if 5 in spec["durations"] else spec["durations"][0]
             self.duration_select = discord.ui.Select(
-                placeholder="Clip duration",
-                min_values=1,
-                max_values=1,
-                options=[
-                    discord.SelectOption(
-                        label=f"{d} seconds",
-                        value=str(d),
-                        default=(d == default_duration),
-                    )
-                    for d in spec["durations"]
-                ],
+                placeholder="Clip duration", min_values=1, max_values=1,
+                options=[discord.SelectOption(label=f"{d} seconds", value=str(d), default=d == default_duration)
+                         for d in spec["durations"]],
             )
-
+            self.add_item(discord.ui.Label(text="1 · Prompt", component=self.prompt_input))
             self.add_item(discord.ui.Label(
-                text="1 · Prompt",
-                description=f"Up to {min(4000, int(spec['prompt_limit'])):,} characters.",
-                component=self.prompt_input,
+                text=f"2 · Image URLs (1–{limit})",
+                description="One direct, publicly accessible image URL per line. The order defines @Image1, @Image2…",
+                component=self.image_urls_input,
             ))
-            self.add_item(discord.ui.Label(
-                text="2 · Reference images",
-                description=(
-                    f"Upload 1–{min(image_limit, 10)} images."
-                    + (" Add images 11–15 in the next step if needed." if image_limit > 10 else " Their order defines the @Image references.")
-                ),
-                component=self.image_upload,
-            ))
-            if self.audio_upload is not None:
+            if self.audio_url_input is not None:
                 self.add_item(discord.ui.Label(
-                    text="3 · Audio reference",
-                    description="Optional: upload one MP3 or WAV file. It will be referenced as @Audio1.",
-                    component=self.audio_upload,
+                    text="3 · Audio URL (optional)",
+                    description="Direct MP3 or WAV link. Leave empty if unused.",
+                    component=self.audio_url_input,
                 ))
-            self.add_item(discord.ui.Label(
-                text="4 · Aspect ratio",
-                description="Only aspect ratios supported by this model are shown.",
-                component=self.aspect_select,
-            ))
-            self.add_item(discord.ui.Label(
-                text="5 · Duration",
-                description="Only durations supported by this model are shown.",
-                component=self.duration_select,
-            ))
+            self.add_item(discord.ui.Label(text="4 · Aspect ratio", component=self.aspect_select))
+            self.add_item(discord.ui.Label(text="5 · Duration", component=self.duration_select))
 
         async def on_submit(self, interaction: discord.Interaction):
-            image_attachments = list(self.image_upload.values)
-            media_attachments = list(image_attachments)
-            if self.audio_upload is not None:
-                media_attachments.extend(list(self.audio_upload.values))
-
-            prompt = str(self.prompt_input.value or "")
-            aspect_value = (
-                self.aspect_select.values[0] if self.aspect_select.values
-                else R2V_MODELS[self.model_key].get("default_aspect", "16:9")
-            )
-            duration = (
-                int(self.duration_select.values[0]) if self.duration_select.values
-                else (5 if 5 in R2V_MODELS[self.model_key]["durations"] else R2V_MODELS[self.model_key]["durations"][0])
-            )
-
-            # Discord limits each FileUpload component to 10 files. MiniMax's
-            # 15-image allowance is therefore completed in a second optional step.
-            if self.model_key == "minimax" and len(image_attachments) == 10:
+            urls = [line.strip() for line in str(self.image_urls_input.value or "").splitlines() if line.strip()]
+            audio_url = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
+            spec = R2V_MODELS[self.model_key]
+            if not urls or len(urls) > R2V_IMAGE_LIMITS[self.model_key]:
                 await interaction.response.send_message(
-                    "You uploaded 10 reference images. You can render with these now, "
-                    "or add up to 5 more images first.",
-                    ephemeral=True,
-                    view=R2VSubmissionView(
-                        cog=self.cog,
-                        model_key=self.model_key,
-                        prompt=prompt,
-                        aspect_value=aspect_value,
-                        duration=duration,
-                        media_attachments=media_attachments,
-                        owner_id=interaction.user.id,
-                    ),
-                )
+                    f"Please provide between 1 and {R2V_IMAGE_LIMITS[self.model_key]} image URLs.", ephemeral=True)
                 return
-
-            # MiniMax has a fixed 768P output. Seedance and WAN offer a
-            # selectable resolution, shown in a follow-up selection step.
+            aspect = self.aspect_select.values[0] if self.aspect_select.values else spec.get("default_aspect", "16:9")
+            duration = int(self.duration_select.values[0]) if self.duration_select.values else spec["durations"][0]
             if self.model_key == "minimax":
                 await interaction.response.defer(ephemeral=True, thinking=True)
                 await self.cog._process_r2v_submission(
-                    interaction=interaction,
-                    model_key=self.model_key,
-                    prompt=prompt,
-                    aspect_value=aspect_value,
-                    duration=duration,
-                    resolution=R2V_MODELS[self.model_key]["default_resolution"],
-                    media_attachments=media_attachments,
-                )
-                return
-
-            await interaction.response.send_message(
-                f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Choose output resolution:",
-                ephemeral=True,
-                view=R2VResolutionView(
-                    cog=self.cog,
-                    model_key=self.model_key,
-                    prompt=prompt,
-                    aspect_value=aspect_value,
-                    duration=duration,
-                    media_attachments=media_attachments,
-                    owner_id=interaction.user.id,
-                ),
-            )
-
+                    interaction, self.model_key, str(self.prompt_input.value or ""),
+                    aspect, duration, spec["default_resolution"], urls, audio_url or None)
+            else:
+                await interaction.response.send_message(
+                    f"🎞️ **{spec['label']}** · Choose output resolution:", ephemeral=True,
+                    view=R2VResolutionView(
+                        cog=self.cog, model_key=self.model_key,
+                        prompt=str(self.prompt_input.value or ""), aspect_value=aspect,
+                        duration=duration, image_urls=urls, audio_url=audio_url or None,
+                        owner_id=interaction.user.id))
 
     class R2VResolutionView(discord.ui.View):
-        def __init__(self, *, cog, model_key: str, prompt: str, aspect_value: str,
-                     duration: int, media_attachments: list[discord.Attachment], owner_id: int):
+        def __init__(self, *, cog, model_key, prompt, aspect_value, duration, image_urls, audio_url, owner_id):
             super().__init__(timeout=300)
-            self.cog = cog
-            self.model_key = model_key
-            self.prompt = prompt
-            self.aspect_value = aspect_value
-            self.duration = duration
-            self.media_attachments = list(media_attachments)
-            self.owner_id = owner_id
+            self.cog, self.model_key, self.prompt = cog, model_key, prompt
+            self.aspect_value, self.duration = aspect_value, duration
+            self.image_urls, self.audio_url, self.owner_id = list(image_urls), audio_url, owner_id
             spec = R2V_MODELS[model_key]
             self.resolution = spec["default_resolution"]
-
             self.resolution_select = discord.ui.Select(
-                placeholder="Output resolution",
-                min_values=1,
-                max_values=1,
-                options=[
-                    discord.SelectOption(
-                        label=str(value).upper() if value == "4k" else str(value),
-                        value=str(value),
-                        default=(value == self.resolution),
-                    )
-                    for value in spec["resolutions"]
-                ],
-            )
+                placeholder="Output resolution", min_values=1, max_values=1,
+                options=[discord.SelectOption(label=str(v), value=str(v), default=v == self.resolution)
+                         for v in spec["resolutions"]])
             self.resolution_select.callback = self._select_resolution
             self.add_item(self.resolution_select)
 
-        async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        async def interaction_check(self, interaction):
             if interaction.user.id != self.owner_id:
-                await interaction.response.send_message(
-                    "This resolution selection belongs to another user.", ephemeral=True
-                )
+                await interaction.response.send_message("This setup belongs to another user.", ephemeral=True)
                 return False
             return True
 
-        async def _select_resolution(self, interaction: discord.Interaction):
+        async def _select_resolution(self, interaction):
             self.resolution = self.resolution_select.values[0]
             await interaction.response.edit_message(
-                content=(
-                    f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · "
-                    f"Selected resolution: **{self.resolution}**\n"
-                    "Press **Start rendering** when you're ready."
-                ),
-                view=self,
-            )
+                content=f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Resolution: **{self.resolution}**\nPress **Start rendering**.", view=self)
 
         @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success)
-        async def start_rendering(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def start_rendering(self, interaction, button):
             await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._process_r2v_submission(
-                interaction=interaction,
-                model_key=self.model_key,
-                prompt=self.prompt,
-                aspect_value=self.aspect_value,
-                duration=self.duration,
-                resolution=self.resolution,
-                media_attachments=list(self.media_attachments),
-            )
-            self.stop()
-
-
-    class R2VExtraImagesModal(discord.ui.Modal):
-        def __init__(self, parent_view):
-            super().__init__(title="MiniMax · Add 5 More Images", timeout=300)
-            self.parent_view = parent_view
-            self.extra_upload = discord.ui.FileUpload(
-                custom_id="r2v_extra_reference_images",
-                required=True,
-                min_values=1,
-                max_values=5,
-            )
-            self.add_item(discord.ui.Label(
-                text="Additional reference images",
-                description="Upload up to 5 more images. These become @Image11 to @Image15.",
-                component=self.extra_upload,
-            ))
-
-        async def on_submit(self, interaction: discord.Interaction):
-            extras = list(self.extra_upload.values)
-            if not extras:
-                await interaction.response.send_message("Please upload at least one additional image.", ephemeral=True)
-                return
-            for attachment in extras:
-                filename = (attachment.filename or "").lower()
-                mime = (attachment.content_type or "").lower()
-                if not (mime.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))):
-                    await interaction.response.send_message(
-                        f"`{attachment.filename}` is not an image. This extra upload accepts images only.",
-                        ephemeral=True,
-                    )
-                    return
-            combined = list(self.parent_view.media_attachments) + extras
-            if len([a for a in combined if not ((a.content_type or "").lower().startswith("audio/") or (a.filename or "").lower().endswith((".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")))]) > 15:
-                await interaction.response.send_message("MiniMax supports up to 15 reference images.", ephemeral=True)
-                return
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            await self.parent_view.cog._process_r2v_submission(
-                interaction=interaction,
-                model_key=self.parent_view.model_key,
-                prompt=self.parent_view.prompt,
-                aspect_value=self.parent_view.aspect_value,
-                duration=self.parent_view.duration,
-                resolution=R2V_MODELS[self.parent_view.model_key]["default_resolution"],
-                media_attachments=combined,
-            )
-
-
-    class R2VSubmissionView(discord.ui.View):
-        def __init__(self, *, cog, model_key: str, prompt: str, aspect_value: str,
-                     duration: int, media_attachments: list[discord.Attachment], owner_id: int):
-            super().__init__(timeout=300)
-            self.cog = cog
-            self.model_key = model_key
-            self.prompt = prompt
-            self.aspect_value = aspect_value
-            self.duration = duration
-            self.media_attachments = list(media_attachments)
-            self.owner_id = owner_id
-
-        async def interaction_check(self, interaction: discord.Interaction) -> bool:
-            if interaction.user.id != self.owner_id:
-                await interaction.response.send_message("This upload step belongs to another user.", ephemeral=True)
-                return False
-            return True
-
-        @discord.ui.button(label="Add up to 5 more images", style=discord.ButtonStyle.primary)
-        async def add_more(self, interaction: discord.Interaction, button: discord.ui.Button):
-            await interaction.response.send_modal(R2VExtraImagesModal(self))
-
-        @discord.ui.button(label="Continue with 10 images", style=discord.ButtonStyle.success)
-        async def continue_with_ten(self, interaction: discord.Interaction, button: discord.ui.Button):
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            await self.cog._process_r2v_submission(
-                interaction=interaction,
-                model_key=self.model_key,
-                prompt=self.prompt,
-                aspect_value=self.aspect_value,
-                duration=self.duration,
-                resolution=R2V_MODELS[self.model_key]["default_resolution"],
-                media_attachments=list(self.media_attachments),
-            )
+                interaction, self.model_key, self.prompt, self.aspect_value,
+                self.duration, self.resolution, list(self.image_urls), self.audio_url)
             self.stop()
 else:
     R2VModal = None
@@ -1477,9 +1289,52 @@ class VeniceVideoCog(commands.Cog):
             return
         await interaction.response.send_modal(R2VModal(self, model.value))
 
+    async def _download_r2v_url(self, url: str, *, role: str) -> tuple[bytes, str]:
+        """Fetch a public direct media URL with size, scheme and SSRF checks."""
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("Only public http:// or https:// media URLs are accepted.")
+        host = parsed.hostname.rstrip(".").lower()
+        if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            raise ValueError("Local network URLs are not allowed.")
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            addresses = {ipaddress.ip_address(info[4][0]) for info in infos}
+            if not addresses or any(not ip.is_global for ip in addresses):
+                raise ValueError("The URL must point to a publicly reachable host.")
+        except socket.gaierror as exc:
+            raise ValueError("The media URL host could not be resolved.") from exc
+        await self._ensure_session()
+        limit = 15 * 1024 * 1024 if role == "audio" else 12 * 1024 * 1024
+        async with self.session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=45)) as response:
+            if response.status != 200:
+                raise ValueError(f"URL returned HTTP {response.status}.")
+            mime = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            length = safe_int(response.headers.get("Content-Length"), 0)
+            if length and length > limit:
+                raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
+            data = await response.content.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
+        if not data:
+            raise ValueError("The media URL returned an empty file.")
+        if role == "image":
+            detected = self._minimax_image_mime(data)
+            if not detected:
+                raise ValueError("URL does not contain a supported PNG, JPEG, WebP or GIF image.")
+            return data, detected
+        if mime not in {"audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav"}:
+            if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+                mime = "audio/wav"
+            elif data.startswith(b"ID3") or data[:2] == b"\xff\xfb":
+                mime = "audio/mpeg"
+            else:
+                raise ValueError("Audio URL must contain an MP3 or WAV file.")
+        return data, "audio/wav" if mime in {"audio/wav", "audio/x-wav"} else "audio/mpeg"
+
     async def _process_r2v_submission(
         self, interaction: discord.Interaction, model_key: str, prompt: str, aspect_value: str,
-        duration: int, resolution: str, media_attachments: list[discord.Attachment],
+        duration: int, resolution: str, image_urls: list[str], audio_url: Optional[str] = None,
     ):
         spec = R2V_MODELS[model_key]
         model_id = spec["id"]
@@ -1490,167 +1345,71 @@ class VeniceVideoCog(commands.Cog):
         if not has_video_access(member):
             await send_video_role_locked(interaction)
             return
-
         final_prompt = (prompt or "").strip()
         if not final_prompt:
             await send_ephemeral(interaction, "❌ Please enter a video prompt.")
             return
         if len(final_prompt) > spec["prompt_limit"]:
-            await send_ephemeral(interaction, f"❌ Prompt is {len(final_prompt):,} characters. Maximum for {spec['label']} is {spec['prompt_limit']:,}.")
+            await send_ephemeral(interaction, f"❌ Prompt exceeds the {spec['prompt_limit']:,} character limit.")
             return
-        if not media_attachments:
-            await send_ephemeral(interaction, "❌ Please upload at least one reference image.")
+        if not image_urls or len(image_urls) > R2V_IMAGE_LIMITS[model_key]:
+            await send_ephemeral(interaction, f"❌ Provide 1–{R2V_IMAGE_LIMITS[model_key]} image URLs.")
             return
-        image_limit = R2V_IMAGE_LIMITS[model_key]
-        attachment_limit = image_limit + (1 if spec.get("audio") else 0)
-        if len(media_attachments) > attachment_limit:
-            audio_note = " and one audio file" if spec.get("audio") else ""
-            await send_ephemeral(
-                interaction,
-                f"❌ Upload up to {image_limit} images{audio_note}."
-            )
+        if audio_url and not spec.get("audio"):
+            await send_ephemeral(interaction, f"❌ {spec['label']} does not accept audio input.")
             return
-        if aspect_value not in spec["aspects"]:
-            await send_ephemeral(interaction, f"❌ Aspect ratio {aspect_value} is not supported by {spec['label']}.")
-            return
-        if duration not in spec["durations"]:
-            await send_ephemeral(interaction, f"❌ Duration {duration}s is not supported by {spec['label']}.")
-            return
-        if resolution not in spec["resolutions"]:
-            await send_ephemeral(interaction, f"❌ Resolution {resolution} is not supported by {spec['label']}.")
-            return
-        if sum(int(a.size or 0) for a in media_attachments) > R2V_MAX_TOTAL_UPLOAD_BYTES:
-            await send_ephemeral(interaction, "❌ Combined media uploads exceed the 24 MB limit.")
-            return
-
-        image_data_urls: list[str] = []
-        audio_data_url: Optional[str] = None
-        saved_source_assets: list[tuple[str, str, str, bytes]] = []
-        for attachment in media_attachments:
-            filename = (attachment.filename or "").lower()
-            mime = self._minimax_attachment_mime(attachment)
-            is_audio = mime.startswith("audio/") or filename.endswith((".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"))
-            if is_audio:
-                if not spec["audio"]:
-                    await send_ephemeral(interaction, f"❌ {spec['label']} does not accept audio input.")
-                    return
-                if audio_data_url is not None:
-                    await send_ephemeral(interaction, "❌ Only one audio reference is supported.")
-                    return
-                if filename.endswith(".mp3"):
-                    mime = "audio/mpeg"
-                elif filename.endswith(".wav"):
-                    mime = "audio/wav"
-                else:
-                    await send_ephemeral(interaction, "❌ Audio references must be MP3 or WAV files.")
-                    return
-                if int(attachment.size or 0) > 15 * 1024 * 1024:
-                    await send_ephemeral(interaction, "❌ Audio references must be 15 MB or smaller.")
-                    return
-                try:
-                    raw = await attachment.read()
-                except Exception as exc:
-                    await send_ephemeral(interaction, f"❌ Could not download `{attachment.filename}`: {exc}")
-                    return
-                if not raw:
-                    await send_ephemeral(interaction, "❌ The audio reference is empty.")
-                    return
-                if mime == "application/octet-stream":
-                    guessed, _ = mimetypes.guess_type(attachment.filename)
-                    mime = guessed or "audio/mpeg"
-                audio_data_url = self._minimax_audio_data_url(raw, mime)
-                saved_source_assets.append(("audio", attachment.filename or "reference.wav", mime, raw))
-                continue
-
-            if not (mime.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))):
-                await send_ephemeral(interaction, f"❌ `{attachment.filename}` is neither a supported image nor audio file.")
-                return
-            try:
-                raw = await attachment.read()
-            except Exception as exc:
-                await send_ephemeral(interaction, f"❌ Could not download `{attachment.filename}`: {exc}")
-                return
-            if not self._minimax_image_mime(raw):
-                await send_ephemeral(interaction, f"❌ `{attachment.filename}` is not a supported PNG, JPEG, WebP or GIF image.")
-                return
-            image_error = check_source_image_for_model(model_id, raw)
-            if image_error:
-                await send_ephemeral(interaction, f"❌ `{attachment.filename}`: {image_error}")
-                return
-            image_data_urls.append(bytes_to_data_url(raw))
-            saved_source_assets.append(("image", attachment.filename or "reference.png", self._minimax_image_mime(raw) or mime, raw))
-
-        if not image_data_urls:
-            await send_ephemeral(interaction, "❌ At least one reference image is required. Audio alone is not supported.")
-            return
-        if len(image_data_urls) > image_limit:
-            await send_ephemeral(
-                interaction,
-                f"❌ {spec['label']} supports at most {image_limit} reference images."
-            )
+        if aspect_value not in spec["aspects"] or duration not in spec["durations"] or resolution not in spec["resolutions"]:
+            await send_ephemeral(interaction, "❌ One of the selected render settings is not supported by this model.")
             return
         if interaction.channel is None:
-            await send_ephemeral(interaction, "❌ Could not determine the channel for the video result.")
+            await send_ephemeral(interaction, "❌ Could not determine the result channel.")
             return
 
-        # Persist the complete, validated setup before starting the provider render.
-        # A failed render therefore leaves the original prompt and media available
-        # for the resume/retry workflow added in the next step.
+        image_data_urls = []
+        audio_data_url = None
+        try:
+            for index, url in enumerate(image_urls, 1):
+                binary, mime = await self._download_r2v_url(url, role="image")
+                image_error = check_source_image_for_model(model_id, binary)
+                if image_error:
+                    raise ValueError(f"Image {index}: {image_error}")
+                image_data_urls.append(bytes_to_data_url(binary))
+            if audio_url:
+                binary, mime = await self._download_r2v_url(audio_url, role="audio")
+                audio_data_url = self._minimax_audio_data_url(binary, mime)
+        except Exception as exc:
+            await send_ephemeral(interaction, f"❌ Could not load reference media: {sanitize_error_text(str(exc), 400)}")
+            return
+
         try:
             project_id = await self.r2v_projects.create_project(
-                guild_id=interaction.guild.id,
-                user_id=member.id,
-                channel_id=interaction.channel.id,
-                model_key=model_key,
-                model_id=model_id,
-                prompt=final_prompt,
-                aspect_value=aspect_value,
-                duration=duration,
-                resolution=resolution,
+                guild_id=interaction.guild.id, user_id=member.id, channel_id=interaction.channel.id,
+                model_key=model_key, model_id=model_id, prompt=final_prompt,
+                aspect_value=aspect_value, duration=duration, resolution=resolution,
             )
-            for position, (role, filename, mime_type, binary) in enumerate(saved_source_assets, start=1):
-                await self.r2v_projects.save_asset(
-                    project_id, position, role, filename, mime_type, binary,
-                )
+            for position, url in enumerate(image_urls, 1):
+                await self.r2v_projects.save_reference(project_id, position, "image", url)
+            if audio_url:
+                await self.r2v_projects.save_reference(project_id, len(image_urls) + 1, "audio", audio_url)
             await self.r2v_projects.update_status(project_id, "ready")
         except Exception as exc:
-            logger.exception("R2V project persistence failed")
-            if "project_id" in locals():
-                with contextlib.suppress(Exception):
-                    await self.r2v_projects.update_status(
-                        project_id, "failed", sanitize_error_text(str(exc), 500),
-                    )
-            await send_ephemeral(
-                interaction,
-                "❌ Could not safely save this R2V project. The render was not started. "
-                "Please try again later.",
-            )
+            logger.exception("R2V URL project persistence failed")
+            await send_ephemeral(interaction, "❌ Could not save this R2V project. The render was not started.")
             return
 
         reference_payload: dict[str, Any] = {"reference_image_urls": image_data_urls}
         if audio_data_url:
             reference_payload["reference_audio_urls"] = [audio_data_url]
-        logger.info(
-            "R2V | project=%s model=%s user=%s images=%s audio=%s "
-            "duration=%ss aspect=%s resolution=%s",
-            project_id, model_id, member.id, len(image_data_urls),
-            bool(audio_data_url), duration, aspect_value, resolution,
-        )
         try:
             render_ok = await self._run_render(
                 interaction=interaction, model_id=model_id, prompt=final_prompt, seconds=duration,
-                aspect_value=aspect_value,
-                target_channel=interaction.channel, image_variants=[reference_payload], kind="video",
-                resolution_override=resolution,
+                aspect_value=aspect_value, target_channel=interaction.channel,
+                image_variants=[reference_payload], kind="video", resolution_override=resolution,
             )
-            await self.r2v_projects.update_status(
-                project_id, "completed" if render_ok else "failed",
-            )
+            await self.r2v_projects.update_status(project_id, "completed" if render_ok else "failed")
         except Exception as exc:
             with contextlib.suppress(Exception):
-                await self.r2v_projects.update_status(
-                    project_id, "failed", sanitize_error_text(str(exc), 500),
-                )
+                await self.r2v_projects.update_status(project_id, "failed", sanitize_error_text(str(exc), 500))
             raise
 
     async def _cleanup_user_ephemerals_delayed(

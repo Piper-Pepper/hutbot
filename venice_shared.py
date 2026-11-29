@@ -776,6 +776,18 @@ class R2VProjectStore:
                     UNIQUE(project_id, position)
                 );
 
+                CREATE TABLE IF NOT EXISTS r2v_references (
+                    reference_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('image','audio')),
+                    source_url TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES r2v_projects(project_id)
+                        ON DELETE CASCADE,
+                    UNIQUE(project_id, position)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_r2v_projects_owner
                     ON r2v_projects(guild_id, user_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_r2v_projects_status
@@ -883,6 +895,62 @@ class R2VProjectStore:
                 filename, mime_type, binary,
             )
 
+    def _save_reference_sync(
+        self, project_id: str, position: int, role: str, source_url: str,
+    ) -> None:
+        import time as _time
+        if role not in {"image", "audio"}:
+            raise ValueError(f"Unsupported R2V reference role: {role}")
+        with self._database() as db:
+            db.execute(
+                """INSERT INTO r2v_references
+                   (project_id, position, role, source_url, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (project_id, int(position), role, str(source_url), _time.time()),
+            )
+            db.execute("UPDATE r2v_projects SET updated_at=? WHERE project_id=?",
+                       (_time.time(), project_id))
+
+    async def save_reference(
+        self, project_id: str, position: int, role: str, source_url: str,
+    ) -> None:
+        await self.initialize()
+        async with self.lock:
+            await asyncio.to_thread(
+                self._save_reference_sync, project_id, position, role, source_url,
+            )
+
+    def _list_projects_sync(self, guild_id: int, user_id: int, limit: int = 20) -> list[dict[str, Any]]:
+        with self._database() as db:
+            rows = db.execute(
+                """SELECT * FROM r2v_projects WHERE guild_id=? AND user_id=?
+                   ORDER BY updated_at DESC LIMIT ?""",
+                (int(guild_id), int(user_id), max(1, min(int(limit), 50))),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def list_projects(self, guild_id: int, user_id: int, limit: int = 20) -> list[dict[str, Any]]:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(self._list_projects_sync, guild_id, user_id, limit)
+
+    def _update_reference_sync(self, project_id: str, position: int, source_url: str) -> None:
+        import time as _time
+        with self._database() as db:
+            cur = db.execute(
+                "UPDATE r2v_references SET source_url=? WHERE project_id=? AND position=?",
+                (str(source_url), project_id, int(position)),
+            )
+            if cur.rowcount != 1:
+                raise KeyError("R2V reference not found")
+            db.execute("UPDATE r2v_projects SET updated_at=? WHERE project_id=?",
+                       (_time.time(), project_id))
+
+    async def update_reference(self, project_id: str, position: int, source_url: str) -> None:
+        await self.initialize()
+        async with self.lock:
+            await asyncio.to_thread(self._update_reference_sync, project_id, position, source_url)
+
     def _update_status_sync(
         self, project_id: str, status: str, last_error: Optional[str] = None,
     ) -> None:
@@ -926,6 +994,11 @@ class R2VProjectStore:
             ).fetchall()
             result = dict(project)
             result["assets"] = [dict(asset) for asset in assets]
+            references = db.execute(
+                "SELECT * FROM r2v_references WHERE project_id=? ORDER BY position ASC",
+                (project_id,),
+            ).fetchall()
+            result["references"] = [dict(reference) for reference in references]
             return result
 
     async def get_project(self, project_id: str) -> Optional[dict[str, Any]]:
