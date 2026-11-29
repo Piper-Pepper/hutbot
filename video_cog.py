@@ -198,7 +198,6 @@ if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
             self.model_key = model_key
 
             self.prompt_input = discord.ui.TextInput(
-                label="Video prompt",
                 style=discord.TextStyle.paragraph,
                 required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
