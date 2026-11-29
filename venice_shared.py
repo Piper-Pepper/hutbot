@@ -20,6 +20,8 @@ import logging.handlers
 import os
 import re
 import shutil
+import sqlite3
+import hashlib
 import sys
 import tempfile
 import time
@@ -699,6 +701,252 @@ def purge_stale_temp_files(max_age_seconds: int = 3600) -> int:
     if removed:
         logger.info("Purged %s stale temp file(s).", removed)
     return removed
+
+
+
+
+# ============ R2V PROJECT STORE ============
+# Keep this directory on a persistent Railway volume. Unlike VENICE_TMP_DIR,
+# these files must survive restarts and failed renders.
+R2V_PROJECT_DIR = env_str("R2V_PROJECT_DIR", "goonhut_r2v_projects")
+
+
+class R2VProjectStore:
+    """Durable R2V drafts: SQLite metadata plus original reference files."""
+
+    def __init__(self, base_dir: str | Path):
+        self.base_dir = Path(base_dir).expanduser().resolve()
+        self.db_path = self.base_dir / "r2v_projects.sqlite3"
+        self.assets_dir = self.base_dir / "assets"
+        self.lock = asyncio.Lock()
+        self._initialized = False
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.db_path, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        return db
+
+    @contextlib.contextmanager
+    def _database(self):
+        db = self._connect()
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def _initialize_sync(self) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.assets_dir.mkdir(parents=True, exist_ok=True)
+        with self._database() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS r2v_projects (
+                    project_id TEXT PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    model_key TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    aspect_value TEXT NOT NULL,
+                    duration INTEGER NOT NULL,
+                    resolution TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'preparing',
+                    last_error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS r2v_assets (
+                    asset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    storage_path TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES r2v_projects(project_id)
+                        ON DELETE CASCADE,
+                    UNIQUE(project_id, position)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_r2v_projects_owner
+                    ON r2v_projects(guild_id, user_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_r2v_projects_status
+                    ON r2v_projects(status, updated_at DESC);
+                """
+            )
+        logger.info("R2V project store ready: %s", self.base_dir)
+
+    async def initialize(self) -> None:
+        async with self.lock:
+            if not self._initialized:
+                await asyncio.to_thread(self._initialize_sync)
+                self._initialized = True
+
+    def _create_project_sync(self, values: dict[str, Any]) -> str:
+        import time as _time
+        project_id = uuid.uuid4().hex
+        now = _time.time()
+        with self._database() as db:
+            db.execute(
+                """
+                INSERT INTO r2v_projects (
+                    project_id, guild_id, user_id, channel_id, model_key,
+                    model_id, prompt, aspect_value, duration, resolution,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?)
+                """,
+                (
+                    project_id, int(values["guild_id"]), int(values["user_id"]),
+                    int(values["channel_id"]), str(values["model_key"]),
+                    str(values["model_id"]), str(values["prompt"]),
+                    str(values["aspect_value"]), int(values["duration"]),
+                    str(values["resolution"]), now, now,
+                ),
+            )
+        return project_id
+
+    async def create_project(self, **values: Any) -> str:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(self._create_project_sync, values)
+
+    def _save_asset_sync(
+        self, project_id: str, position: int, role: str, filename: str,
+        mime_type: str, binary: bytes,
+    ) -> dict[str, Any]:
+        import time as _time
+        if role not in {"image", "audio"}:
+            raise ValueError(f"Unsupported R2V asset role: {role}")
+        project_dir = self.assets_dir / project_id
+        project_dir.mkdir(parents=True, exist_ok=True)
+
+        suffix = Path(filename or "").suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+            suffix = ".bin"
+        asset_name = f"asset_{int(position):02d}_{uuid.uuid4().hex[:10]}{suffix}"
+        final_path = project_dir / asset_name
+        temp_file = final_path.with_suffix(final_path.suffix + ".part")
+        try:
+            with open(temp_file, "wb") as fh:
+                fh.write(binary)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temp_file, final_path)
+            digest = hashlib.sha256(binary).hexdigest()
+            now = _time.time()
+            with self._database() as db:
+                db.execute(
+                    """
+                    INSERT INTO r2v_assets (
+                        project_id, position, role, filename, mime_type,
+                        size_bytes, sha256, storage_path, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id, int(position), role, filename or asset_name,
+                        mime_type or "application/octet-stream", len(binary),
+                        digest, str(final_path.relative_to(self.base_dir)), now,
+                    ),
+                )
+                db.execute(
+                    "UPDATE r2v_projects SET updated_at=? WHERE project_id=?",
+                    (now, project_id),
+                )
+            return {
+                "position": int(position), "role": role, "filename": filename,
+                "mime_type": mime_type, "size_bytes": len(binary),
+                "sha256": digest, "path": str(final_path),
+            }
+        except Exception:
+            with contextlib.suppress(Exception):
+                temp_file.unlink(missing_ok=True)
+            with contextlib.suppress(Exception):
+                final_path.unlink(missing_ok=True)
+            raise
+
+    async def save_asset(
+        self, project_id: str, position: int, role: str, filename: str,
+        mime_type: str, binary: bytes,
+    ) -> dict[str, Any]:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(
+                self._save_asset_sync, project_id, position, role,
+                filename, mime_type, binary,
+            )
+
+    def _update_status_sync(
+        self, project_id: str, status: str, last_error: Optional[str] = None,
+    ) -> None:
+        import time as _time
+        with self._database() as db:
+            cursor = db.execute(
+                """
+                UPDATE r2v_projects
+                SET status=?, last_error=?, updated_at=?
+                WHERE project_id=?
+                """,
+                (status, last_error, _time.time(), project_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"R2V project not found: {project_id}")
+
+    async def update_status(
+        self, project_id: str, status: str, last_error: Optional[str] = None,
+    ) -> None:
+        await self.initialize()
+        async with self.lock:
+            await asyncio.to_thread(
+                self._update_status_sync, project_id, status, last_error,
+            )
+
+    def _get_project_sync(self, project_id: str) -> Optional[dict[str, Any]]:
+        with self._database() as db:
+            project = db.execute(
+                "SELECT * FROM r2v_projects WHERE project_id=?",
+                (project_id,),
+            ).fetchone()
+            if project is None:
+                return None
+            assets = db.execute(
+                """
+                SELECT * FROM r2v_assets
+                WHERE project_id=?
+                ORDER BY position ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            result = dict(project)
+            result["assets"] = [dict(asset) for asset in assets]
+            return result
+
+    async def get_project(self, project_id: str) -> Optional[dict[str, Any]]:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(self._get_project_sync, project_id)
+
+
+_r2v_project_stores: dict[str, R2VProjectStore] = {}
+
+
+def get_r2v_project_store(
+    base_dir: str | Path = R2V_PROJECT_DIR,
+) -> R2VProjectStore:
+    resolved = str(Path(base_dir).expanduser().resolve())
+    store = _r2v_project_stores.get(resolved)
+    if store is None:
+        store = R2VProjectStore(resolved)
+        _r2v_project_stores[resolved] = store
+    return store
+
 
 
 # ============ VIDEO COMPRESSION (ffmpeg, disk-based) ============

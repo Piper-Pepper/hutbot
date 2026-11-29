@@ -53,6 +53,7 @@ from venice_shared import (
     get_model_prompt_limit,
     get_model_resolution,
     get_quota_store,
+    get_r2v_project_store,
     get_t2v_profile,
     get_video_budget_for_member,
     has_video_access,
@@ -513,6 +514,7 @@ class VeniceVideoCog(commands.Cog):
         self._active_users_lock = asyncio.Lock()
 
         self.video_quota = get_quota_store(VIDEO_QUOTA_FILE)
+        self.r2v_projects = get_r2v_project_store()
         self._starter_ready = False
 
     # ---------- lifecycle ----------
@@ -526,6 +528,7 @@ class VeniceVideoCog(commands.Cog):
 
     async def cog_load(self):
         await self._ensure_session()
+        await self.r2v_projects.initialize()
         if TEXT_VIDEO_CHANNEL_ID > 0:
             self.bot.add_view(T2VStarterView(TEXT_VIDEO_CHANNEL_ID))
             register_starter_reposter(TEXT_VIDEO_CHANNEL_ID, self._repost_t2v_starter)
@@ -1522,6 +1525,7 @@ class VeniceVideoCog(commands.Cog):
 
         image_data_urls: list[str] = []
         audio_data_url: Optional[str] = None
+        saved_source_assets: list[tuple[str, str, str, bytes]] = []
         for attachment in media_attachments:
             filename = (attachment.filename or "").lower()
             mime = self._minimax_attachment_mime(attachment)
@@ -1555,6 +1559,7 @@ class VeniceVideoCog(commands.Cog):
                     guessed, _ = mimetypes.guess_type(attachment.filename)
                     mime = guessed or "audio/mpeg"
                 audio_data_url = self._minimax_audio_data_url(raw, mime)
+                saved_source_assets.append(("audio", attachment.filename or "reference.wav", mime, raw))
                 continue
 
             if not (mime.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))):
@@ -1573,6 +1578,7 @@ class VeniceVideoCog(commands.Cog):
                 await send_ephemeral(interaction, f"❌ `{attachment.filename}`: {image_error}")
                 return
             image_data_urls.append(bytes_to_data_url(raw))
+            saved_source_assets.append(("image", attachment.filename or "reference.png", self._minimax_image_mime(raw) or mime, raw))
 
         if not image_data_urls:
             await send_ephemeral(interaction, "❌ At least one reference image is required. Audio alone is not supported.")
@@ -1587,16 +1593,65 @@ class VeniceVideoCog(commands.Cog):
             await send_ephemeral(interaction, "❌ Could not determine the channel for the video result.")
             return
 
+        # Persist the complete, validated setup before starting the provider render.
+        # A failed render therefore leaves the original prompt and media available
+        # for the resume/retry workflow added in the next step.
+        try:
+            project_id = await self.r2v_projects.create_project(
+                guild_id=interaction.guild.id,
+                user_id=member.id,
+                channel_id=interaction.channel.id,
+                model_key=model_key,
+                model_id=model_id,
+                prompt=final_prompt,
+                aspect_value=aspect_value,
+                duration=duration,
+                resolution=resolution,
+            )
+            for position, (role, filename, mime_type, binary) in enumerate(saved_source_assets, start=1):
+                await self.r2v_projects.save_asset(
+                    project_id, position, role, filename, mime_type, binary,
+                )
+            await self.r2v_projects.update_status(project_id, "ready")
+        except Exception as exc:
+            logger.exception("R2V project persistence failed")
+            if "project_id" in locals():
+                with contextlib.suppress(Exception):
+                    await self.r2v_projects.update_status(
+                        project_id, "failed", sanitize_error_text(str(exc), 500),
+                    )
+            await send_ephemeral(
+                interaction,
+                "❌ Could not safely save this R2V project. The render was not started. "
+                "Please try again later.",
+            )
+            return
+
         reference_payload: dict[str, Any] = {"reference_image_urls": image_data_urls}
         if audio_data_url:
             reference_payload["reference_audio_urls"] = [audio_data_url]
-        logger.info("R2V | model=%s user=%s images=%s audio=%s duration=%ss aspect=%s resolution=%s", model_id, member.id, len(image_data_urls), bool(audio_data_url), duration, aspect_value, resolution)
-        await self._run_render(
-            interaction=interaction, model_id=model_id, prompt=final_prompt, seconds=duration,
-            aspect_value=aspect_value,
-            target_channel=interaction.channel, image_variants=[reference_payload], kind="video",
-            resolution_override=resolution,
+        logger.info(
+            "R2V | project=%s model=%s user=%s images=%s audio=%s "
+            "duration=%ss aspect=%s resolution=%s",
+            project_id, model_id, member.id, len(image_data_urls),
+            bool(audio_data_url), duration, aspect_value, resolution,
         )
+        try:
+            render_ok = await self._run_render(
+                interaction=interaction, model_id=model_id, prompt=final_prompt, seconds=duration,
+                aspect_value=aspect_value,
+                target_channel=interaction.channel, image_variants=[reference_payload], kind="video",
+                resolution_override=resolution,
+            )
+            await self.r2v_projects.update_status(
+                project_id, "completed" if render_ok else "failed",
+            )
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await self.r2v_projects.update_status(
+                    project_id, "failed", sanitize_error_text(str(exc), 500),
+                )
+            raise
 
     async def _cleanup_user_ephemerals_delayed(
         self, interaction: discord.Interaction, delay: float = 8.0
