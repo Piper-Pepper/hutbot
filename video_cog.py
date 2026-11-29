@@ -25,6 +25,10 @@ from venice_shared import (
     TEXT_VIDEO_CHANNEL_ID,
     TEXT_VIDEO_MODEL_PROFILES,
     VIDEO_MODEL_PROFILES,
+    R2V_MODEL_PROFILES,
+    VENICE_VIDEO_R2V_MODEL_MINIMAX,
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE,
+    VENICE_VIDEO_R2V_MODEL_WAN3,
     T2VStarterView,
     add_rating_reactions,
     build_generation_success_text,
@@ -86,13 +90,13 @@ VENICE_VIDEO_RESOLUTION_FALLBACK = os.getenv("VENICE_VIDEO_RESOLUTION", "720p")
 VENICE_VIDEO_I2V_MODEL_DEFAULT = os.getenv("VENICE_VIDEO_I2V_MODEL", DEFAULT_VIDEO_MODEL)
 
 # Reference-to-video models exposed through the unified /r2v command.
-MINIMAX_H3_CHILI_R2V_MODEL = "minimax-h3-chili-reference-to-video"
-SEEDANCE_2_R2V_MODEL = "seedance-2-0-reference-to-video-basic"
-WAN_3_R2V_MODEL = "wan-3-0-reference-to-video"
+MINIMAX_H3_CHILI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_MINIMAX
+SEEDANCE_2_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE
+WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
 R2V_MODELS = {
-    "minimax": {"id": MINIMAX_H3_CHILI_R2V_MODEL, "label": "MiniMax H3 Chili", "prompt_limit": 7000, "durations": list(range(4, 16)), "aspects": ["adaptive", "16:9", "21:9", "4:3", "1:1", "3:4", "9:16"], "resolutions": ["768P"], "audio": True, "default_resolution": "768P"},
-    "seedance": {"id": SEEDANCE_2_R2V_MODEL, "label": "Seedance 2.0", "prompt_limit": 10000, "durations": list(range(4, 16)), "aspects": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "resolutions": ["4k", "1080p", "720p", "480p"], "audio": True, "default_resolution": "1080p"},
-    "wan3": {"id": WAN_3_R2V_MODEL, "label": "WAN 3.0 Reference", "prompt_limit": 20000, "durations": [2, 5, 10, 15, 20, 25, 30], "aspects": ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"], "resolutions": ["1080p", "720p", "480p"], "audio": False, "default_resolution": "720p"},
+    "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
+    "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
+    "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
 }
 R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
@@ -100,16 +104,7 @@ R2V_MODEL_CHOICES = [
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
 ]
 R2V_MAX_IMAGES = 5
-R2V_MAX_TOTAL_UPLOAD_BYTES = 40 * 1024 * 1024
-R2V_ASPECT_CHOICES = [
-    app_commands.Choice(name="Adaptive (provider default)", value="adaptive"),
-    app_commands.Choice(name="16:9", value="16:9"),
-    app_commands.Choice(name="21:9", value="21:9"),
-    app_commands.Choice(name="4:3", value="4:3"),
-    app_commands.Choice(name="1:1", value="1:1"),
-    app_commands.Choice(name="3:4", value="3:4"),
-    app_commands.Choice(name="9:16", value="9:16"),
-]
+R2V_MAX_TOTAL_UPLOAD_BYTES = 24 * 1024 * 1024
 
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
 
@@ -219,13 +214,14 @@ if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
                 options=[discord.SelectOption(label=(r.upper() if r == "4k" else r), value=r, default=(r == spec["default_resolution"])) for r in spec["resolutions"]],
             )
             self.media_upload = discord.ui.FileUpload(
-                custom_id="r2v_media_files", required=True, min_values=1, max_values=6,
+                custom_id="r2v_media_files", required=True, min_values=1,
+                max_values=(R2V_MAX_IMAGES + 1 if spec["audio"] else R2V_MAX_IMAGES),
             )
             self.add_item(discord.ui.Label(text="Video prompt", description=f"Up to 4,000 characters here. Attach a .txt file for up to {spec['prompt_limit']:,} total.", component=self.prompt_input))
             self.add_item(discord.ui.Label(text="Aspect ratio", description="16:9 is preselected. Only ratios supported by this model are shown.", component=self.aspect_select))
             self.add_item(discord.ui.Label(text="Duration", description="Only durations supported by this model are shown.", component=self.duration_select))
             self.add_item(discord.ui.Label(text="Resolution", description=("Fixed at 768P for MiniMax H3 Chili." if model_key == "minimax" else "Choose the output resolution."), component=self.resolution_select))
-            media_note = "Upload 1–5 images and optionally one audio file in the same picker. File order determines @Image1…@Image5 and @Audio1." if spec["audio"] else "Upload 1–5 reference images together. Audio input is not supported by WAN 3.0."
+            media_note = "Upload 1–5 images plus optional audio. Order sets @Image1–@Image5 and @Audio1." if spec["audio"] else "Upload 1–5 reference images. Audio input is unavailable for WAN 3.0."
             self.add_item(discord.ui.Label(text="Reference media", description=media_note, component=self.media_upload))
 
         async def on_submit(self, interaction: discord.Interaction):
@@ -1237,6 +1233,9 @@ class VeniceVideoCog(commands.Cog):
 
         prompt_parts = [(prompt or "").strip()] if (prompt or "").strip() else []
         if prompt_file is not None:
+            if int(prompt_file.size or 0) > 128 * 1024:
+                await send_ephemeral(interaction, "❌ The `.txt` prompt file must be 128 KB or smaller.")
+                return
             try:
                 prompt_text = (await prompt_file.read()).decode("utf-8-sig").strip()
             except UnicodeDecodeError:
@@ -1286,6 +1285,16 @@ class VeniceVideoCog(commands.Cog):
                 if audio_data_url is not None:
                     await send_ephemeral(interaction, "❌ Only one audio reference is supported.")
                     return
+                if filename.endswith(".mp3"):
+                    mime = "audio/mpeg"
+                elif filename.endswith(".wav"):
+                    mime = "audio/wav"
+                else:
+                    await send_ephemeral(interaction, "❌ Audio references must be MP3 or WAV files.")
+                    return
+                if int(attachment.size or 0) > 15 * 1024 * 1024:
+                    await send_ephemeral(interaction, "❌ Audio references must be 15 MB or smaller.")
+                    return
                 try:
                     raw = await attachment.read()
                 except Exception as exc:
@@ -1311,6 +1320,10 @@ class VeniceVideoCog(commands.Cog):
             if not self._minimax_image_mime(raw):
                 await send_ephemeral(interaction, f"❌ `{attachment.filename}` is not a supported PNG, JPEG, WebP or GIF image.")
                 return
+            image_error = check_source_image_for_model(model_id, raw)
+            if image_error:
+                await send_ephemeral(interaction, f"❌ `{attachment.filename}`: {image_error}")
+                return
             image_data_urls.append(bytes_to_data_url(raw))
 
         if not image_data_urls:
@@ -1329,7 +1342,7 @@ class VeniceVideoCog(commands.Cog):
         logger.info("R2V | model=%s user=%s images=%s audio=%s duration=%ss aspect=%s resolution=%s", model_id, member.id, len(image_data_urls), bool(audio_data_url), duration, aspect_value, resolution)
         await self._run_render(
             interaction=interaction, model_id=model_id, prompt=final_prompt, seconds=duration,
-            aspect_value=None if aspect_value == "adaptive" else aspect_value,
+            aspect_value=aspect_value,
             target_channel=interaction.channel, image_variants=[reference_payload], kind="video",
             resolution_override=resolution,
         )
@@ -1394,10 +1407,20 @@ class VeniceVideoCog(commands.Cog):
                          f"  {profile['resolution']} • {durations} • AR: {ratios}"
                          f" • ~{speed}x realtime")
 
+        lines.append("\n🎞️ **Reference → Video (/r2v)**")
+        for model_id, profile in R2V_MODEL_PROFILES.items():
+            durations = ", ".join(f"{d}s" for d in profile["durations"])
+            ratios = "/".join(profile["aspects"])
+            resolutions = "/".join(profile["resolutions"])
+            lines.append(f"• `{model_id}` → {profile['label']}\n"
+                         f"  {resolutions} • {durations} • AR: {ratios}"
+                         f" • audio input: {'yes' if profile['audio'] else 'no'}")
+
         channel_info = (f"<#{TEXT_VIDEO_CHANNEL_ID}>" if TEXT_VIDEO_CHANNEL_ID > 0
                         else "`not configured`")
-        lines.append(f"\nMax per render: **{MAX_VIDEO_RENDER_SECONDS}s** "
-                     f"• T2V channel: {channel_info}")
+        lines.append(f"\nLegacy I2V/T2V max per render: **{MAX_VIDEO_RENDER_SECONDS}s** "
+                     f"• R2V uses each model's listed duration limits"
+                     f" • T2V channel: {channel_info}")
         await ctx.send("\n".join(lines)[:1950])
 
     @commands.command(name="video_timing")
@@ -1406,7 +1429,7 @@ class VeniceVideoCog(commands.Cog):
         """Show the estimates that drive the progress bar and poll interval."""
         lines = ["⏱️ **Render estimates**"]
         seen: set[str] = set()
-        for table in (VIDEO_MODEL_PROFILES, TEXT_VIDEO_MODEL_PROFILES):
+        for table in (VIDEO_MODEL_PROFILES, TEXT_VIDEO_MODEL_PROFILES, R2V_MODEL_PROFILES):
             for model_id, profile in table.items():
                 if model_id in seen:
                     continue
@@ -1449,6 +1472,9 @@ class VeniceVideoCog(commands.Cog):
             lines.append(f"{'✅' if model_id in live_ids else '❌'} `{model_id}`")
         lines += ["", "**T2V**"]
         for model_id in TEXT_VIDEO_MODEL_PROFILES:
+            lines.append(f"{'✅' if model_id in live_ids else '❌'} `{model_id}`")
+        lines += ["", "**R2V**"]
+        for model_id in R2V_MODEL_PROFILES:
             lines.append(f"{'✅' if model_id in live_ids else '❌'} `{model_id}`")
         await ctx.send("\n".join(lines)[:1900])
 

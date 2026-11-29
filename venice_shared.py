@@ -1467,6 +1467,14 @@ VENICE_VIDEO_T2V_MODEL_LTX25 = env_str(
 VENICE_VIDEO_T2V_MODEL_MINIMAX = env_str(
     "VENICE_VIDEO_T2V_MODEL_MINIMAX", "minimax-h3-max-text-to-video")
 
+# --- reference-to-video model IDs ---
+VENICE_VIDEO_R2V_MODEL_MINIMAX = env_str(
+    "VENICE_VIDEO_R2V_MODEL_MINIMAX", "minimax-h3-chili-reference-to-video")
+VENICE_VIDEO_R2V_MODEL_SEEDANCE = env_str(
+    "VENICE_VIDEO_R2V_MODEL_SEEDANCE", "seedance-2-0-reference-to-video-basic")
+VENICE_VIDEO_R2V_MODEL_WAN3 = env_str(
+    "VENICE_VIDEO_R2V_MODEL_WAN3", "wan-3-0-reference-to-video")
+
 # Backwards-compatible aliases for older imports.
 VENICE_VIDEO_I2V_MODEL_ENHANCED = VENICE_VIDEO_I2V_MODEL_WAN3
 VENICE_VIDEO_I2V_MODEL_STANDARD = VENICE_VIDEO_I2V_MODEL_WAN3
@@ -1565,6 +1573,72 @@ TEXT_VIDEO_MODEL_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
+# Reference-to-video models exposed through the unified /r2v command.
+# Values come from GET /models?type=video and the model specs supplied
+# for this integration. Keep this catalog separate from legacy I2V/T2V.
+R2V_MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    VENICE_VIDEO_R2V_MODEL_MINIMAX: {
+        "id": VENICE_VIDEO_R2V_MODEL_MINIMAX,
+        "label": "MiniMax H3 Chili",
+        "button_label": "MiniMax H3 Chili",
+        "resolution": "768P",
+        "default_resolution": "768P",
+        "resolutions": ["768P"],
+        "durations": list(range(4, 16)),
+        "aspects": ["adaptive", "16:9", "21:9", "4:3", "1:1", "3:4", "9:16"],
+        "aspect_ratios": ["adaptive", "16:9", "21:9", "4:3", "1:1", "3:4", "9:16"],
+        "default_aspect": "16:9",
+        "prompt_limit": 7000,
+        "audio": True,
+        "audio_input": True,
+        "min_short_side": 0,
+        "min_aspect_ratio": None,
+        "max_aspect_ratio": None,
+        "est_seconds_per_second": 40,
+        "uncensored": True,
+    },
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE: {
+        "id": VENICE_VIDEO_R2V_MODEL_SEEDANCE,
+        "label": "Seedance 2.0",
+        "button_label": "Seedance 2.0",
+        "resolution": "1080p",
+        "default_resolution": "1080p",
+        "resolutions": ["4k", "1080p", "720p", "480p"],
+        "durations": list(range(4, 16)),
+        "aspects": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "default_aspect": "16:9",
+        "prompt_limit": 10000,
+        "audio": True,
+        "audio_input": True,
+        "min_short_side": 300,
+        "min_aspect_ratio": 0.4,
+        "max_aspect_ratio": 2.5,
+        "est_seconds_per_second": 40,
+        "uncensored": False,
+    },
+    VENICE_VIDEO_R2V_MODEL_WAN3: {
+        "id": VENICE_VIDEO_R2V_MODEL_WAN3,
+        "label": "WAN 3.0 Reference",
+        "button_label": "WAN 3.0 Reference",
+        "resolution": "720p",
+        "default_resolution": "720p",
+        "resolutions": ["1080p", "720p", "480p"],
+        "durations": [2, 5, 10, 15, 20, 25, 30],
+        "aspects": ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+        "aspect_ratios": ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+        "default_aspect": "16:9",
+        "prompt_limit": 20000,
+        "audio": False,
+        "audio_input": False,
+        "min_short_side": 240,
+        "min_aspect_ratio": None,
+        "max_aspect_ratio": None,
+        "est_seconds_per_second": 40,
+        "uncensored": True,
+    },
+}
+
 DEFAULT_VIDEO_MODEL = VENICE_VIDEO_I2V_MODEL_WAN3
 
 VIDEO_DURATION_CHOICES: list[int] = sorted(
@@ -1613,6 +1687,8 @@ def any_video_profile(model_id: str) -> dict[str, Any]:
         return VIDEO_MODEL_PROFILES[key]
     if key in TEXT_VIDEO_MODEL_PROFILES:
         return TEXT_VIDEO_MODEL_PROFILES[key]
+    if key in R2V_MODEL_PROFILES:
+        return R2V_MODEL_PROFILES[key]
     return _VIDEO_PROFILE_FALLBACK
 
 
@@ -1625,11 +1701,19 @@ def is_known_t2v_model(model_id: str) -> bool:
 
 
 def is_any_known_video_model(model_id: str) -> bool:
-    return is_known_video_model(model_id) or is_known_t2v_model(model_id)
+    key = (model_id or "").strip()
+    return (
+        is_known_video_model(key)
+        or is_known_t2v_model(key)
+        or key in R2V_MODEL_PROFILES
+    )
 
 
 def known_video_model_labels() -> list[str]:
-    return [p["button_label"] for p in VIDEO_MODEL_PROFILES.values()]
+    return (
+        [p["button_label"] for p in VIDEO_MODEL_PROFILES.values()]
+        + [p["button_label"] for p in R2V_MODEL_PROFILES.values()]
+    )
 
 
 def get_model_durations(model_id: str) -> list[int]:
@@ -1696,15 +1780,27 @@ def check_source_image_for_model(
     model_id: str, image_bytes: Optional[bytes]
 ) -> Optional[str]:
     """Error string if the source image violates a model constraint, else None."""
-    min_side = get_model_min_short_side(model_id)
-    if min_side <= 0 or not image_bytes:
+    if not image_bytes:
         return None
+    profile = any_video_profile(model_id)
     dims = image_dimensions(image_bytes)
     if not dims:
         return None
-    if min(dims) < min_side:
+
+    min_side = int(profile.get("min_short_side") or 0)
+    if min_side > 0 and min(dims) < min_side:
         return (f"Source image too small: short edge is {min(dims)}px, "
                 f"this model requires at least {min_side}px.")
+
+    ratio = dims[0] / max(1, dims[1])
+    min_ratio = profile.get("min_aspect_ratio")
+    max_ratio = profile.get("max_aspect_ratio")
+    if min_ratio is not None and ratio < float(min_ratio):
+        return (f"Source image aspect ratio is too narrow ({ratio:.2f}:1); "
+                f"this model requires at least {float(min_ratio):.1f}:1.")
+    if max_ratio is not None and ratio > float(max_ratio):
+        return (f"Source image aspect ratio is too wide ({ratio:.2f}:1); "
+                f"this model allows at most {float(max_ratio):.1f}:1.")
     return None
 
 
