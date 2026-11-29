@@ -195,6 +195,8 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 # discord.py 2.7+ provides native upload components in modals.
 # The model is selected by the slash command first. The following modal keeps
 # prompt, images, optional audio, duration and aspect ratio together.
+# Resolution is selected immediately after the modal for models that support
+# multiple resolutions, because Discord modals allow at most five components.
 if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
     class R2VModal(discord.ui.Modal):
         def __init__(self, cog, model_key: str):
@@ -319,16 +321,98 @@ if hasattr(discord.ui, "FileUpload") and hasattr(discord.ui, "Label"):
                 )
                 return
 
+            # MiniMax has a fixed 768P output. Seedance and WAN offer a
+            # selectable resolution, shown in a follow-up selection step.
+            if self.model_key == "minimax":
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                await self.cog._process_r2v_submission(
+                    interaction=interaction,
+                    model_key=self.model_key,
+                    prompt=prompt,
+                    aspect_value=aspect_value,
+                    duration=duration,
+                    resolution=R2V_MODELS[self.model_key]["default_resolution"],
+                    media_attachments=media_attachments,
+                )
+                return
+
+            await interaction.response.send_message(
+                f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Choose output resolution:",
+                ephemeral=True,
+                view=R2VResolutionView(
+                    cog=self.cog,
+                    model_key=self.model_key,
+                    prompt=prompt,
+                    aspect_value=aspect_value,
+                    duration=duration,
+                    media_attachments=media_attachments,
+                    owner_id=interaction.user.id,
+                ),
+            )
+
+
+    class R2VResolutionView(discord.ui.View):
+        def __init__(self, *, cog, model_key: str, prompt: str, aspect_value: str,
+                     duration: int, media_attachments: list[discord.Attachment], owner_id: int):
+            super().__init__(timeout=300)
+            self.cog = cog
+            self.model_key = model_key
+            self.prompt = prompt
+            self.aspect_value = aspect_value
+            self.duration = duration
+            self.media_attachments = list(media_attachments)
+            self.owner_id = owner_id
+            spec = R2V_MODELS[model_key]
+            self.resolution = spec["default_resolution"]
+
+            self.resolution_select = discord.ui.Select(
+                placeholder="Output resolution",
+                min_values=1,
+                max_values=1,
+                options=[
+                    discord.SelectOption(
+                        label=str(value).upper() if value == "4k" else str(value),
+                        value=str(value),
+                        default=(value == self.resolution),
+                    )
+                    for value in spec["resolutions"]
+                ],
+            )
+            self.resolution_select.callback = self._select_resolution
+            self.add_item(self.resolution_select)
+
+        async def interaction_check(self, interaction: discord.Interaction) -> bool:
+            if interaction.user.id != self.owner_id:
+                await interaction.response.send_message(
+                    "This resolution selection belongs to another user.", ephemeral=True
+                )
+                return False
+            return True
+
+        async def _select_resolution(self, interaction: discord.Interaction):
+            self.resolution = self.resolution_select.values[0]
+            await interaction.response.edit_message(
+                content=(
+                    f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · "
+                    f"Selected resolution: **{self.resolution}**\n"
+                    "Press **Start rendering** when you're ready."
+                ),
+                view=self,
+            )
+
+        @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success)
+        async def start_rendering(self, interaction: discord.Interaction, button: discord.ui.Button):
             await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._process_r2v_submission(
                 interaction=interaction,
                 model_key=self.model_key,
-                prompt=prompt,
-                aspect_value=aspect_value,
-                duration=duration,
-                resolution=R2V_MODELS[self.model_key]["default_resolution"],
-                media_attachments=media_attachments,
+                prompt=self.prompt,
+                aspect_value=self.aspect_value,
+                duration=self.duration,
+                resolution=self.resolution,
+                media_attachments=list(self.media_attachments),
             )
+            self.stop()
 
 
     class R2VExtraImagesModal(discord.ui.Modal):
