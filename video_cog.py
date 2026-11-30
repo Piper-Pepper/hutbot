@@ -203,138 +203,284 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 
 
 
-# discord.py 2.7+ provides native upload components in modals.
-# The model is selected by the slash command first. The following modal keeps
-# prompt, images, optional audio, duration and aspect ratio together.
-# Resolution is selected immediately after the modal for models that support
-# multiple resolutions, because Discord modals allow at most five components.
-if hasattr(discord.ui, "Label"):
-    class R2VModal(discord.ui.Modal):
-        def __init__(self, cog, model_key: str, selected_images: list[dict[str, Any]], cache_token: str):
-            spec = R2V_MODELS[model_key]
-            super().__init__(title=f"{spec['label']} · R2V Setup", timeout=300)
-            self.cog, self.model_key = cog, model_key
-            self.selected_images = list(selected_images)
-            self.cache_token = cache_token
-            self.prompt_input = discord.ui.TextInput(
-                style=discord.TextStyle.paragraph, required=True,
-                max_length=min(4000, int(spec["prompt_limit"])),
-                default=("\n".join(
-                    f"@Image{i}" for i in range(1, len(self.selected_images) + 1)
-                ) + "\n\n") if self.selected_images else None,
-                placeholder="Describe scene, motion and camera. Reference labels are prefilled.")
-            self.add_item(discord.ui.Label(text="Prompt", component=self.prompt_input))
-            self.audio_url_input = None
-            if spec.get("audio"):
-                self.audio_url_input = discord.ui.TextInput(
-                    style=discord.TextStyle.short, required=False, max_length=1000,
-                    placeholder="Optional direct MP3/WAV URL")
-                self.add_item(discord.ui.Label(text="Audio URL (optional)", component=self.audio_url_input))
-            self.aspect_select = discord.ui.Select(
-                placeholder="Aspect ratio", min_values=1, max_values=1,
-                options=[discord.SelectOption(
-                    label=("Adaptive · Follow references" if a == "adaptive" else a),
-                    value=a, default=(a == spec.get("default_aspect", "16:9")))
-                    for a in spec["aspects"]])
-            self.duration_select = discord.ui.Select(
-                placeholder="Clip duration", min_values=1, max_values=1,
-                options=[discord.SelectOption(label=f"{d} seconds", value=str(d),
-                    default=d == (5 if 5 in spec["durations"] else spec["durations"][0]))
-                    for d in spec["durations"]])
-            self.add_item(discord.ui.Label(text="Aspect ratio", component=self.aspect_select))
-            self.add_item(discord.ui.Label(text="Duration", component=self.duration_select))
+# R2V prompt capture uses a private thread instead of a modal. Discord modals
+# are fixed overlays and cannot show the reference thumbnails beside the prompt.
+class R2VResolutionView(discord.ui.View):
+    def __init__(self, *, cog, model_key, prompt, aspect_value, duration,
+                 image_urls, audio_url, owner_id, library_images=None, prepared_images=None):
+        super().__init__(timeout=600)
+        self.cog, self.model_key, self.prompt = cog, model_key, prompt
+        self.aspect_value, self.duration = aspect_value, int(duration)
+        self.image_urls, self.audio_url, self.owner_id = list(image_urls), audio_url, owner_id
+        self.library_images = list(library_images or [])
+        self.prepared_images = list(prepared_images or [])
+        spec = R2V_MODELS[model_key]
+        self.resolution = spec["default_resolution"]
 
-        async def on_submit(self, interaction: discord.Interaction):
-            r2v_started = asyncio.get_running_loop().time()
-            logger.info("[R2V] STAGE=modal_submit user=%s model=%s selected_images=%d",
-                        interaction.user.id, self.model_key, len(self.selected_images))
-            spec = R2V_MODELS[self.model_key]
-            # Keep the prompt exactly as the user composed it. The @ImageN
-            # labels are prefilled in the modal so the user can position them
-            # anywhere in the description; never strip or append them here.
-            final_prompt = str(self.prompt_input.value or "").strip()
-            if not final_prompt:
-                await interaction.response.send_message(
-                    "Please enter a prompt.", ephemeral=True)
-                return
-            if len(final_prompt) > int(spec["prompt_limit"]):
-                await interaction.response.send_message(
-                    f"Prompt exceeds the {spec['prompt_limit']:,} character limit.",
-                    ephemeral=True)
-                return
-            urls = [str(x["source_url"]) for x in self.selected_images]
-            audio = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
-            aspect = self.aspect_select.values[0] if self.aspect_select.values else spec.get("default_aspect", "16:9")
-            duration = int(self.duration_select.values[0]) if self.duration_select.values else spec["durations"][0]
-            logger.info("[R2V] STAGE=modal_validated model=%s prompt_chars=%d images=%d audio=%s aspect=%s duration=%s elapsed=%.2fs",
-                        self.model_key, len(final_prompt), len(urls), bool(audio), aspect, duration,
-                        asyncio.get_running_loop().time() - r2v_started)
-            prepared_images = self.cog._consume_r2v_prepared_session(
-                self.cache_token, interaction.user.id, self.model_key
-            )
-            if prepared_images is None:
-                await interaction.response.send_message(
-                    "❌ The prepared image session expired. Please select the images again.",
-                    ephemeral=True)
-                return
-            if self.model_key == "minimax":
-                logger.info("[R2V] STAGE=discord_defer_begin model=%s", self.model_key)
-                await interaction.response.defer(ephemeral=True, thinking=True)
-                logger.info("[R2V] STAGE=discord_defer_done model=%s", self.model_key)
-                await self.cog._process_r2v_submission(
-                    interaction, self.model_key, final_prompt, aspect, duration,
-                    spec["default_resolution"], urls, audio or None, library_images=self.selected_images,
-                    prepared_images=prepared_images)
-            else:
-                await interaction.response.send_message(
-                    f"🎞️ **{spec['label']}** · Choose output resolution:", ephemeral=True,
-                    view=R2VResolutionView(
-                        cog=self.cog, model_key=self.model_key, prompt=final_prompt,
-                        aspect_value=aspect, duration=duration, image_urls=urls,
-                        audio_url=audio or None, owner_id=interaction.user.id,
-                        library_images=self.selected_images, prepared_images=prepared_images))
-    class R2VResolutionView(discord.ui.View):
-        def __init__(self, *, cog, model_key, prompt, aspect_value, duration,
-                     image_urls, audio_url, owner_id, library_images=None, prepared_images=None):
-            super().__init__(timeout=300)
-            self.cog, self.model_key, self.prompt = cog, model_key, prompt
-            self.aspect_value, self.duration = aspect_value, duration
-            self.image_urls, self.audio_url, self.owner_id = list(image_urls), audio_url, owner_id
-            self.library_images = list(library_images or [])
-            self.prepared_images = list(prepared_images or [])
-            spec = R2V_MODELS[model_key]
-            self.resolution = spec["default_resolution"]
-            self.resolution_select = discord.ui.Select(
-                placeholder="Output resolution", min_values=1, max_values=1,
-                options=[discord.SelectOption(label=str(v), value=str(v), default=v == self.resolution)
-                         for v in spec["resolutions"]])
-            self.resolution_select.callback = self._select_resolution
-            self.add_item(self.resolution_select)
-        async def interaction_check(self, interaction):
-            if interaction.user.id != self.owner_id:
-                await interaction.response.send_message("This setup belongs to another user.", ephemeral=True)
-                return False
-            return True
-        async def _select_resolution(self, interaction):
-            self.resolution = self.resolution_select.values[0]
-            await interaction.response.edit_message(
-                content=f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Resolution: **{self.resolution}**\nPress **Start rendering**.", view=self)
-        @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success)
-        async def start_rendering(self, interaction, button):
-            logger.info("[R2V] STAGE=resolution_start_click user=%s model=%s resolution=%s images=%d",
-                        interaction.user.id, self.model_key, self.resolution, len(self.image_urls))
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            logger.info("[R2V] STAGE=resolution_start_deferred model=%s", self.model_key)
-            try:
-                await self.cog._process_r2v_submission(
-                    interaction, self.model_key, self.prompt, self.aspect_value,
-                    self.duration, self.resolution, self.image_urls, self.audio_url,
-                    library_images=self.library_images, prepared_images=self.prepared_images)
-            finally:
-                self.prepared_images.clear()
-                self.stop()
-else:
-    R2VModal = None
+        self.aspect_select = discord.ui.Select(
+            placeholder="Aspect ratio", min_values=1, max_values=1,
+            options=[discord.SelectOption(
+                label=("Adaptive · Follow references" if a == "adaptive" else a),
+                value=a, default=a == self.aspect_value)
+                for a in spec["aspects"]])
+        self.aspect_select.callback = self._select_aspect
+        self.add_item(self.aspect_select)
+
+        self.duration_select = discord.ui.Select(
+            placeholder="Clip duration", min_values=1, max_values=1,
+            options=[discord.SelectOption(
+                label=f"{d} seconds", value=str(d), default=d == self.duration)
+                for d in spec["durations"]])
+        self.duration_select.callback = self._select_duration
+        self.add_item(self.duration_select)
+
+        self.resolution_select = discord.ui.Select(
+            placeholder="Output resolution", min_values=1, max_values=1,
+            options=[discord.SelectOption(
+                label=str(v), value=str(v), default=v == self.resolution)
+                for v in spec["resolutions"]])
+        self.resolution_select.callback = self._select_resolution
+        self.add_item(self.resolution_select)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This R2V setup belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    async def _refresh(self, interaction):
+        await interaction.response.edit_message(
+            content=(f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · "
+                     f"**{self.aspect_value}** · **{self.duration}s** · "
+                     f"**{self.resolution}**\n"
+                     "Check the settings, then press **Start rendering**."),
+            view=self)
+
+    async def _select_aspect(self, interaction):
+        self.aspect_value = self.aspect_select.values[0]
+        await self._refresh(interaction)
+
+    async def _select_duration(self, interaction):
+        self.duration = int(self.duration_select.values[0])
+        await self._refresh(interaction)
+
+    async def _select_resolution(self, interaction):
+        self.resolution = self.resolution_select.values[0]
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success, row=3)
+    async def start_rendering(self, interaction, button):
+        logger.info("[R2V] STAGE=thread_settings_start user=%s model=%s resolution=%s images=%d",
+                    interaction.user.id, self.model_key, self.resolution, len(self.image_urls))
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self.cog._process_r2v_submission(
+                interaction, self.model_key, self.prompt, self.aspect_value,
+                self.duration, self.resolution, self.image_urls, self.audio_url,
+                library_images=self.library_images, prepared_images=self.prepared_images)
+        finally:
+            self.prepared_images.clear()
+            self.stop()
+
+
+class R2VThreadPromptView(discord.ui.View):
+    """Collect a prompt as a normal thread message, keeping reference thumbnails visible."""
+    def __init__(self, *, cog, owner_id, model_key, selected_images, cache_token, thread):
+        super().__init__(timeout=900)
+        self.cog, self.owner_id, self.model_key = cog, owner_id, model_key
+        self.selected_images = list(selected_images)
+        self.cache_token, self.thread = cache_token, thread
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This private R2V setup belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Use latest prompt message", style=discord.ButtonStyle.success, emoji="📝")
+    async def use_prompt(self, interaction, button):
+        session = self.cog._peek_r2v_prepared_session(
+            self.cache_token, self.owner_id, self.model_key)
+        if session is None:
+            await interaction.response.send_message(
+                "❌ The prepared image session expired. Please run `/r2v` again.",
+                ephemeral=True)
+            self.stop()
+            return
+
+        prompt_message = None
+        async for message in self.thread.history(limit=30, oldest_first=False):
+            if message.author.id == self.owner_id and not message.author.bot:
+                prompt_message = message
+                break
+        if prompt_message is None or not prompt_message.content.strip():
+            await interaction.response.send_message(
+                "Please write your prompt as a normal message in this thread first.",
+                ephemeral=True)
+            return
+
+        raw_text = prompt_message.content.strip()
+        audio_url = None
+        audio_match = re.search(
+            r"(?im)^\s*(?:audio(?:\s+url)?|soundtrack)\s*:\s*(https?://\S+)\s*$",
+            raw_text)
+        if audio_match:
+            audio_url = audio_match.group(1).rstrip(".,)")
+            raw_text = (raw_text[:audio_match.start()] + raw_text[audio_match.end():]).strip()
+
+        spec = R2V_MODELS[self.model_key]
+        if not raw_text:
+            await interaction.response.send_message(
+                "The prompt is empty after extracting the audio URL.", ephemeral=True)
+            return
+        if len(raw_text) > int(spec["prompt_limit"]):
+            await interaction.response.send_message(
+                f"Prompt exceeds the {spec['prompt_limit']:,} character limit.",
+                ephemeral=True)
+            return
+        if audio_url and not spec.get("audio"):
+            await interaction.response.send_message(
+                f"{spec['label']} does not accept audio input. Remove the `Audio URL:` line.",
+                ephemeral=True)
+            return
+
+        prepared_session = self.cog._peek_r2v_prepared_session(
+            self.cache_token, interaction.user.id, self.model_key)
+        if prepared_session is None:
+            await interaction.response.send_message(
+                "❌ The prepared image session expired. Please select the images again.",
+                ephemeral=True)
+            self.stop()
+            return
+
+        urls = [str(item["source_url"]) for item in self.selected_images]
+        embeds = []
+        for index, item in enumerate(self.selected_images, 1):
+            embed = discord.Embed(
+                title=f"Image {index}: {discord.utils.escape_markdown(str(item.get('name') or 'Reference'))}",
+                color=discord.Color.green())
+            source_url = str(item.get("source_url") or "").strip()
+            if source_url:
+                embed.set_thumbnail(url=source_url)
+            embeds.append(embed)
+
+        prepared_images = list(prepared_session["images"])
+        settings_view = R2VResolutionView(
+            cog=self.cog, model_key=self.model_key, prompt=raw_text,
+            aspect_value=spec.get("default_aspect", "16:9"),
+            duration=(5 if 5 in spec["durations"] else spec["durations"][0]),
+            image_urls=urls, audio_url=audio_url, owner_id=self.owner_id,
+            library_images=self.selected_images, prepared_images=prepared_images)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self.thread.send(
+                content=(f"✅ Prompt captured ({len(raw_text):,} characters). "
+                         + ("🎵 Audio URL attached.\n" if audio_url else "\n")
+                         + "Choose the render settings below. The reference order is unchanged."),
+                embeds=embeds, view=settings_view)
+            self.cog._r2v_prepared_sessions.pop(self.cache_token, None)
+            await interaction.followup.send(
+                "Your prompt and render settings are ready in this private thread.",
+                ephemeral=True)
+        except Exception as exc:
+            logger.exception("[R2V] STAGE=thread_settings_message_failed user=%s", self.owner_id)
+            await interaction.followup.send(
+                f"❌ Could not post render settings: {sanitize_error_text(str(exc), 250)}",
+                ephemeral=True)
+        self.stop()
+
+    @discord.ui.button(label="Cancel R2V", style=discord.ButtonStyle.danger, emoji="✖️")
+    async def cancel(self, interaction, button):
+        self.cog._r2v_prepared_sessions.pop(self.cache_token, None)
+        await interaction.response.send_message(
+            "R2V setup cancelled. You can close this private thread.", ephemeral=True)
+        self.stop()
+
+
+class R2VPreparedPreviewView(discord.ui.View):
+    """Creates a private prompt thread after reference images are prepared."""
+    def __init__(self, *, cog, owner_id, model_key, selected_images, cache_token):
+        super().__init__(timeout=300)
+        self.cog, self.owner_id, self.model_key = cog, owner_id, model_key
+        self.selected_images = list(selected_images)
+        self.cache_token = cache_token
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This prepared image set belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Open R2V prompt workspace", style=discord.ButtonStyle.success, emoji="📝")
+    async def open_prompt(self, interaction, button):
+        session = self.cog._peek_r2v_prepared_session(
+            self.cache_token, self.owner_id, self.model_key)
+        if session is None:
+            await interaction.response.send_message(
+                "❌ The prepared image session expired. Run `/r2v` again.",
+                ephemeral=True)
+            self.stop()
+            return
+        parent = interaction.channel
+        if not isinstance(parent, discord.TextChannel):
+            await interaction.response.send_message(
+                "❌ A private R2V thread can only be created from a server text channel.",
+                ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        thread = None
+        try:
+            thread = await parent.create_thread(
+                name=f"r2v-{interaction.user.display_name[:35]}",
+                type=discord.ChannelType.private_thread,
+                invitable=False,
+                reason="Private R2V prompt workspace")
+            await thread.add_user(interaction.user)
+
+            embeds = []
+            for index, item in enumerate(self.selected_images, 1):
+                embed = discord.Embed(
+                    title=f"Image {index}: {discord.utils.escape_markdown(str(item.get('name') or 'Reference'))}",
+                    description="Reference image · Ready",
+                    color=discord.Color.green())
+                source_url = str(item.get("source_url") or "").strip()
+                if source_url:
+                    embed.set_thumbnail(url=source_url)
+                embeds.append(embed)
+
+            prompt_view = R2VThreadPromptView(
+                cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
+                selected_images=self.selected_images, cache_token=self.cache_token,
+                thread=thread)
+            await thread.send(
+                content=(
+                    f"## 🎬 {R2V_MODELS[self.model_key]['label']} · Prompt workspace\n"
+                    "The numbered thumbnails are your references. Use `@Image1`, `@Image2`, etc. "
+                    "in your prompt to refer to them.\n\n"
+                    "**Write your complete video prompt as a normal message below.**\n"
+                    "Optional soundtrack: add a separate line like `Audio URL: https://…` "
+                    "(MP3/WAV direct link).\n"
+                    "When you're ready, press **Use latest prompt message**."
+                ),
+                embeds=embeds, view=prompt_view)
+            await interaction.followup.send(
+                f"✅ Your private R2V workspace is ready: {thread.mention}",
+                ephemeral=True)
+            self.stop()
+        except Exception as exc:
+            logger.exception("[R2V] STAGE=private_thread_create_failed user=%s", self.owner_id)
+            if thread is not None:
+                with contextlib.suppress(Exception):
+                    await thread.delete(reason="R2V workspace setup failed")
+            await interaction.followup.send(
+                "❌ Could not create the private R2V thread. Check that the bot has "
+                "`Create Private Threads`, `Send Messages in Threads` and `Manage Threads` "
+                f"permissions. Details: {sanitize_error_text(str(exc), 250)}",
+                ephemeral=True)
 
 
 class R2VLibraryImageModal(discord.ui.Modal):
@@ -370,34 +516,6 @@ class R2VLibraryImageModal(discord.ui.Modal):
             return
         await interaction.response.send_message(
             f"Saved **{discord.utils.escape_markdown(name)}** in your R2V library.", ephemeral=True)
-
-
-class R2VPreparedPreviewView(discord.ui.View):
-    """Ephemeral image proof-sheet; opens the prompt only after media is ready."""
-    def __init__(self, *, cog, owner_id, model_key, selected_images, cache_token):
-        super().__init__(timeout=300)
-        self.cog, self.owner_id, self.model_key = cog, owner_id, model_key
-        self.selected_images = list(selected_images)
-        self.cache_token = cache_token
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("This prepared image set belongs to another user.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="Open prompt form", style=discord.ButtonStyle.success, emoji="📝")
-    async def open_prompt(self, interaction, button):
-        session = self.cog._peek_r2v_prepared_session(self.cache_token, self.owner_id, self.model_key)
-        if session is None:
-            await interaction.response.send_message(
-                "❌ The prepared image session expired. Run `/r2v` again.", ephemeral=True)
-            self.stop()
-            return
-        await interaction.response.send_modal(
-            R2VModal(self.cog, self.model_key, self.selected_images, self.cache_token)
-        )
-        self.stop()
 
 
 class R2VImageSelectionView(discord.ui.View):
@@ -459,9 +577,8 @@ class R2VImageSelectionView(discord.ui.View):
                 f"❌ Could not prepare the selected images: {sanitize_error_text(str(exc), 350)}",
                 ephemeral=True)
             return
-        # Compact reference strip: keep the original library URLs so Discord
-        # renders the same source images as the R2V Library manager. Thumbnails
-        # keep the proof sheet small while the prompt modal is opened above it.
+        # Compact reference strip. The next step opens a private thread so the
+        # user can compose a prompt while these thumbnails remain visible.
         embeds = []
         for index, item in enumerate(prepared, 1):
             source = selected[index - 1]
@@ -479,7 +596,7 @@ class R2VImageSelectionView(discord.ui.View):
         await interaction.followup.send(
             content=(f"✅ **{len(prepared)} reference image(s) loaded and prepared.**\n"
                      "The numbered order below is the order used for `@Image1`, `@Image2`, etc. "
-                     "Open the prompt form when you're happy with the selection."),
+                     "Open the private prompt workspace when you're ready."),
             embeds=embeds, view=view, ephemeral=True)
         self.stop()
     async def _previous(self, interaction):
@@ -1620,9 +1737,6 @@ class VeniceVideoCog(commands.Cog):
         if not VENICE_API_KEY or not VENICE_VIDEO_QUEUE_URL or not VENICE_VIDEO_RETRIEVE_URL:
             await send_ephemeral(interaction, "❌ Venice video API configuration is incomplete. Check the API key and queue/retrieve URLs.")
             return
-        if R2VModal is None:
-            await send_ephemeral(interaction, "❌ The upload form requires discord.py 2.7 or newer. Update discord.py and restart the bot.")
-            return
         if model.value not in R2V_MODELS:
             await send_ephemeral(interaction, "❌ Unknown R2V model selection.")
             return
@@ -1640,7 +1754,7 @@ class VeniceVideoCog(commands.Cog):
             cog=self, owner_id=interaction.user.id, guild_id=interaction.guild.id,
             model_key=model.value, images=images)
         await interaction.response.send_message(
-            view._summary() + "\\n\\nSelect the references for this render:",
+            view._summary() + "\n\nSelect the references for this render:",
             ephemeral=True, view=view)
 
     @app_commands.command(name="r2v_image_add", description="Add an image URL to your personal R2V library.")
@@ -1664,7 +1778,7 @@ class VeniceVideoCog(commands.Cog):
         view = R2VLibraryManageView(
             cog=self, owner_id=interaction.user.id, guild_id=interaction.guild.id, images=images)
         await interaction.response.send_message(
-            f"**Your R2V image library** · {len(images)} image(s)\\nChoose an entry to preview, edit or delete.",
+            f"**Your R2V image library** · {len(images)} image(s)\nChoose an entry to preview, edit or delete.",
             ephemeral=True, view=view)
 
     async def _download_r2v_url(self, url: str, *, role: str) -> tuple[bytes, str]:
