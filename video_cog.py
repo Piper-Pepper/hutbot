@@ -1694,9 +1694,22 @@ class VeniceVideoCog(commands.Cog):
             length = safe_int(response.headers.get("Content-Length"), 0)
             if length and length > limit:
                 raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
-            data = await response.content.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
+            # Stream the ENTIRE response. StreamReader.read(n) may return only
+            # the currently available chunk, not the complete HTTP body. That
+            # previously produced truncated JPEGs which then failed Pillow's
+            # strict decoder even though the source URL itself was valid.
+            chunks = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                chunks.extend(chunk)
+                if len(chunks) > limit:
+                    raise ValueError(
+                        f"Media exceeds the {limit // (1024*1024)} MB limit."
+                    )
+            data = bytes(chunks)
+            if length and not response.headers.get("Content-Encoding") and len(data) != length:
+                raise ValueError(
+                    f"Incomplete media download: received {len(data):,} of {length:,} bytes."
+                )
         if not data:
             raise ValueError("The media URL returned an empty file.")
         logger.info("[R2V] STAGE=media_download_done role=%s bytes=%d mime=%s elapsed=%.2fs",
