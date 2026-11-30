@@ -20,10 +20,11 @@ import aiohttp
 import discord
 
 try:
-    from PIL import Image as PILImage, ImageOps as PILImageOps
+    from PIL import Image as PILImage, ImageOps as PILImageOps, ImageFile as PILImageFile
 except Exception:
     PILImage = None
     PILImageOps = None
+    PILImageFile = None
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
@@ -1481,10 +1482,19 @@ class VeniceVideoCog(commands.Cog):
             raise RuntimeError(
                 "Pillow is required to validate and normalize R2V reference images."
             )
+        if PILImageFile is None:
+            raise RuntimeError("Pillow ImageFile support is unavailable.")
+
+        # Some older library cache entries are a few bytes short. Pillow can
+        # often recover the actual pixels, but only when truncated-image
+        # loading is enabled. Keep the setting scoped to this synchronous
+        # decode and always restore the process-wide default afterwards.
+        previous_truncated_setting = PILImageFile.LOAD_TRUNCATED_IMAGES
         try:
+            PILImageFile.LOAD_TRUNCATED_IMAGES = True
             with PILImage.open(io.BytesIO(binary)) as source:
                 source.seek(0)
-                source.load()  # Force full decode now, before submitting the job.
+                source.load()
                 image = PILImageOps.exif_transpose(source) if PILImageOps else source.copy()
                 if image.mode in ("RGBA", "LA") or "transparency" in image.info:
                     rgba = image.convert("RGBA")
@@ -1501,6 +1511,8 @@ class VeniceVideoCog(commands.Cog):
                 return normalized
         except Exception as exc:
             raise ValueError(f"Reference image cannot be decoded or normalized: {exc}") from exc
+        finally:
+            PILImageFile.LOAD_TRUNCATED_IMAGES = previous_truncated_setting
 
     @app_commands.command(
         name="r2v",
@@ -1693,6 +1705,11 @@ class VeniceVideoCog(commands.Cog):
                 # original cached container (the current failure reports an
                 # unreadable reference image during downstream processing).
                 binary = self._normalize_reference_image(binary)
+                # Replace a stale/truncated cache entry with the recovered,
+                # normalized JPEG so subsequent generations use clean bytes.
+                if image_id and interaction.guild:
+                    await self.r2v_projects.cache_library_image(
+                        interaction.guild.id, member.id, int(image_id), binary, "image/jpeg")
                 image_data_urls.append(bytes_to_data_url(binary))
                 logger.info(
                     "[R2V %s] STAGE=image_ready index=%d source_mime=%s "
