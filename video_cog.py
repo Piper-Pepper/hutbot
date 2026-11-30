@@ -342,13 +342,15 @@ class R2VLibraryImageModal(discord.ui.Modal):
             return
         name, url = str(self.name_input.value).strip(), str(self.url_input.value).strip()
         try:
-            binary, mime = await self.cog._download_r2v_url(url, role="image")
+            # Validate that the URL currently serves a usable image, but do not
+            # persist the downloaded bytes. The URL remains the library's source of truth.
+            await self.cog._download_r2v_url(url, role="image")
             if self.image:
                 await self.cog.r2v_projects.update_library_image(
-                    interaction.guild.id, interaction.user.id, int(self.image["image_id"]), name, url, binary, mime)
+                    interaction.guild.id, interaction.user.id, int(self.image["image_id"]), name, url)
             else:
                 await self.cog.r2v_projects.add_library_image(
-                    interaction.guild.id, interaction.user.id, name, url, binary, mime)
+                    interaction.guild.id, interaction.user.id, name, url)
         except Exception as exc:
             await interaction.response.send_message(
                 f"Could not save image: {sanitize_error_text(str(exc), 300)}", ephemeral=True)
@@ -1679,22 +1681,9 @@ class VeniceVideoCog(commands.Cog):
             for index, url in enumerate(image_urls, 1):
                 item = library_images[index - 1] if index <= len(library_images) else {}
                 image_id = item.get("image_id")
-                cached = None
-                if image_id and interaction.guild:
-                    cached = await self.r2v_projects.read_library_image_cache(
-                        interaction.guild.id, member.id, int(image_id))
-                if cached:
-                    binary, mime = cached
-                    logger.info("[R2V %s] STAGE=image_cache_hit index=%d image_id=%s bytes=%d mime=%s",
-                                trace_id, index, image_id, len(binary), mime)
-                else:
-                    logger.info("[R2V %s] STAGE=image_cache_miss index=%d image_id=%s", trace_id, index, image_id)
-                    # Backward compatibility: older library entries only have a URL.
-                    # Fetch once, then persist locally for all future renders.
-                    binary, mime = await self._download_r2v_url(url, role="image")
-                    if image_id and interaction.guild:
-                        await self.r2v_projects.cache_library_image(
-                            interaction.guild.id, member.id, int(image_id), binary, mime)
+                # Always fetch the current source URL. No persistent image cache:
+                # normalize only in memory for this render.
+                binary, mime = await self._download_r2v_url(url, role="image")
                 image_error = check_source_image_for_model(model_id, binary)
                 if image_error:
                     raise ValueError(f"Image {index}: {image_error}")
@@ -1705,11 +1694,6 @@ class VeniceVideoCog(commands.Cog):
                 # original cached container (the current failure reports an
                 # unreadable reference image during downstream processing).
                 binary = self._normalize_reference_image(binary)
-                # Replace a stale/truncated cache entry with the recovered,
-                # normalized JPEG so subsequent generations use clean bytes.
-                if image_id and interaction.guild:
-                    await self.r2v_projects.cache_library_image(
-                        interaction.guild.id, member.id, int(image_id), binary, "image/jpeg")
                 image_data_urls.append(bytes_to_data_url(binary))
                 logger.info(
                     "[R2V %s] STAGE=image_ready index=%d source_mime=%s "

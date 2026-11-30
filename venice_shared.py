@@ -979,25 +979,18 @@ class R2VProjectStore:
             )
         return {"cached_path": str(target), "mime_type": mime_type, "sha256": digest, "size_bytes": len(binary)}
 
-    def _add_library_image_sync(self, guild_id: int, user_id: int, name: str, source_url: str, binary: bytes, mime_type: str) -> int:
+    def _add_library_image_sync(self, guild_id: int, user_id: int, name: str, source_url: str) -> int:
         with self._database() as db:
             cur = db.execute(
                 "INSERT INTO r2v_image_library (guild_id,user_id,name,source_url,created_at,updated_at) VALUES (?,?,?,?,?,?)",
                 (int(guild_id), int(user_id), str(name).strip(), str(source_url).strip(), time.time(), time.time()),
             )
-            image_id = int(cur.lastrowid)
-        try:
-            self._write_library_cache_sync(guild_id, user_id, image_id, binary, mime_type)
-        except Exception:
-            with self._database() as db:
-                db.execute("DELETE FROM r2v_image_library WHERE guild_id=? AND user_id=? AND image_id=?", (int(guild_id), int(user_id), image_id))
-            raise
-        return image_id
+            return int(cur.lastrowid)
 
-    async def add_library_image(self, guild_id: int, user_id: int, name: str, source_url: str, binary: bytes, mime_type: str) -> int:
+    async def add_library_image(self, guild_id: int, user_id: int, name: str, source_url: str) -> int:
         await self.initialize()
         async with self.lock:
-            return await asyncio.to_thread(self._add_library_image_sync, guild_id, user_id, name, source_url, binary, mime_type)
+            return await asyncio.to_thread(self._add_library_image_sync, guild_id, user_id, name, source_url)
 
     def _list_library_images_sync(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
         with self._database() as db:
@@ -1019,18 +1012,25 @@ class R2VProjectStore:
         async with self.lock:
             return await asyncio.to_thread(self._get_library_image_sync, guild_id, user_id, image_id)
 
-    def _update_library_image_sync(self, guild_id: int, user_id: int, image_id: int, name: str, source_url: str, binary: bytes, mime_type: str) -> bool:
+    def _update_library_image_sync(self, guild_id: int, user_id: int, image_id: int, name: str, source_url: str) -> bool:
         with self._database() as db:
-            cur = db.execute("UPDATE r2v_image_library SET name=?, source_url=?, updated_at=? WHERE guild_id=? AND user_id=? AND image_id=?", (str(name).strip(), str(source_url).strip(), time.time(), int(guild_id), int(user_id), int(image_id)))
-            ok = cur.rowcount == 1
-        if ok:
-            self._write_library_cache_sync(guild_id, user_id, image_id, binary, mime_type)
-        return ok
+            row = db.execute(
+                "SELECT cached_path FROM r2v_image_library WHERE guild_id=? AND user_id=? AND image_id=?",
+                (int(guild_id), int(user_id), int(image_id)),
+            ).fetchone()
+            cur = db.execute(
+                "UPDATE r2v_image_library SET name=?, source_url=?, cached_path=NULL, mime_type=NULL, sha256=NULL, size_bytes=NULL, updated_at=? WHERE guild_id=? AND user_id=? AND image_id=?",
+                (str(name).strip(), str(source_url).strip(), time.time(), int(guild_id), int(user_id), int(image_id)),
+            )
+        if cur.rowcount == 1 and row and row["cached_path"]:
+            with contextlib.suppress(OSError):
+                Path(row["cached_path"]).unlink()
+        return cur.rowcount == 1
 
-    async def update_library_image(self, guild_id: int, user_id: int, image_id: int, name: str, source_url: str, binary: bytes, mime_type: str) -> bool:
+    async def update_library_image(self, guild_id: int, user_id: int, image_id: int, name: str, source_url: str) -> bool:
         await self.initialize()
         async with self.lock:
-            return await asyncio.to_thread(self._update_library_image_sync, guild_id, user_id, image_id, name, source_url, binary, mime_type)
+            return await asyncio.to_thread(self._update_library_image_sync, guild_id, user_id, image_id, name, source_url)
 
     def _read_library_cache_sync(self, guild_id: int, user_id: int, image_id: int) -> Optional[tuple[bytes, str]]:
         with self._database() as db:
