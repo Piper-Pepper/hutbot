@@ -20,11 +20,10 @@ import aiohttp
 import discord
 
 try:
-    from PIL import Image as PILImage, ImageOps as PILImageOps, ImageFile as PILImageFile
+    from PIL import Image as PILImage, ImageOps as PILImageOps
 except Exception:
     PILImage = None
     PILImageOps = None
-    PILImageFile = None
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
@@ -460,16 +459,20 @@ class R2VImageSelectionView(discord.ui.View):
                 f"❌ Could not prepare the selected images: {sanitize_error_text(str(exc), 350)}",
                 ephemeral=True)
             return
-        files = []
+        # Preview the canonical library URL directly, exactly like the R2V
+        # Library manager. The cached/normalized bytes are reserved for the API
+        # payload and must not be used as Discord preview attachments.
         embeds = []
         for index, item in enumerate(prepared, 1):
-            filename = f"r2v_reference_{index}.jpg"
-            files.append(discord.File(io.BytesIO(item["bytes"]), filename=filename))
+            source = selected[index - 1]
+            source_url = str(source.get("source_url") or "").strip()
             embed = discord.Embed(
-                title=f"Image {index}: {discord.utils.escape_markdown(str(selected[index-1].get('name') or 'Reference'))}",
-                description=f"Ready · {item['width']} × {item['height']} · {len(item['bytes']):,} bytes",
+                title=f"Image {index}: {discord.utils.escape_markdown(str(source.get('name') or 'Reference'))}",
+                description=(f"Ready · {item['width']} × {item['height']} · "
+                             f"{len(item['bytes']):,} cached bytes"),
                 color=discord.Color.green())
-            embed.set_image(url=f"attachment://{filename}")
+            if source_url:
+                embed.set_image(url=source_url)
             embeds.append(embed)
         view = R2VPreparedPreviewView(
             cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
@@ -478,7 +481,7 @@ class R2VImageSelectionView(discord.ui.View):
             content=(f"✅ **{len(prepared)} reference image(s) loaded and prepared.**\n"
                      "The numbered order below is the order used for `@Image1`, `@Image2`, etc. "
                      "Open the prompt form when you're happy with the selection."),
-            embeds=embeds, files=files, view=view, ephemeral=True)
+            embeds=embeds, view=view, ephemeral=True)
         self.stop()
     async def _previous(self, interaction):
         self.page-=1; self._build()
@@ -1548,27 +1551,25 @@ class VeniceVideoCog(commands.Cog):
 
     @staticmethod
     def _normalize_reference_image(binary: bytes) -> bytes:
-        """Decode and re-encode references as clean baseline JPEGs.
+        """Strictly decode and re-encode a complete reference as baseline JPEG.
 
-        The Venice queue can accept a data URL, but the downstream MiniMax
-        worker rejected the submitted references as unreadable. Re-encoding
-        strips unusual container metadata and avoids passing WebP/GIF payloads
-        through to the provider.
+        Truncated-image recovery is deliberately disabled: Pillow's permissive
+        mode can fill missing scan data with a flat gray/black area and still
+        return a seemingly valid JPEG. A reference is only marked ready after
+        both the source and the normalized JPEG have been fully decoded.
         """
         if PILImage is None:
-            raise RuntimeError(
-                "Pillow is required to validate and normalize R2V reference images."
-            )
-        if PILImageFile is None:
-            raise RuntimeError("Pillow ImageFile support is unavailable.")
+            raise RuntimeError("Pillow is required to validate and normalize R2V reference images.")
+        if not binary:
+            raise ValueError("The downloaded image is empty.")
 
-        # Some older library cache entries are a few bytes short. Pillow can
-        # often recover the actual pixels, but only when truncated-image
-        # loading is enabled. Keep the setting scoped to this synchronous
-        # decode and always restore the process-wide default afterwards.
-        previous_truncated_setting = PILImageFile.LOAD_TRUNCATED_IMAGES
         try:
-            PILImageFile.LOAD_TRUNCATED_IMAGES = True
+            # First pass checks the container/stream integrity without accepting
+            # partially decoded pixel data.
+            with PILImage.open(io.BytesIO(binary)) as probe:
+                probe.verify()
+
+            # verify() invalidates the image object, so reopen and fully decode.
             with PILImage.open(io.BytesIO(binary)) as source:
                 source.seek(0)
                 source.load()
@@ -1583,13 +1584,18 @@ class VeniceVideoCog(commands.Cog):
                 output = io.BytesIO()
                 image.save(output, format="JPEG", quality=92, optimize=True, progressive=False)
                 normalized = output.getvalue()
-                if not normalized.startswith(b"\xff\xd8\xff"):
-                    raise ValueError("JPEG encoder returned an invalid image.")
-                return normalized
+
+            if not normalized.startswith(b"\xff\xd8\xff"):
+                raise ValueError("JPEG encoder returned an invalid image.")
+
+            # Final round-trip validation catches encoder/output corruption too.
+            with PILImage.open(io.BytesIO(normalized)) as check:
+                check.load()
+                if check.format != "JPEG" or check.width < 1 or check.height < 1:
+                    raise ValueError("Normalized JPEG failed its full decode check.")
+            return normalized
         except Exception as exc:
-            raise ValueError(f"Reference image cannot be decoded or normalized: {exc}") from exc
-        finally:
-            PILImageFile.LOAD_TRUNCATED_IMAGES = previous_truncated_setting
+            raise ValueError(f"Reference image is incomplete, corrupted or unsupported: {exc}") from exc
 
     @app_commands.command(
         name="r2v",
