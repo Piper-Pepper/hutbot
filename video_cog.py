@@ -5,6 +5,7 @@ import contextlib
 import json
 import ipaddress
 import socket
+import io
 from urllib.parse import urlparse
 import logging
 import mimetypes
@@ -17,6 +18,12 @@ from typing import Any, Optional
 
 import aiohttp
 import discord
+
+try:
+    from PIL import Image as PILImage, ImageOps as PILImageOps
+except Exception:
+    PILImage = None
+    PILImageOps = None
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
@@ -1461,6 +1468,40 @@ class VeniceVideoCog(commands.Cog):
             return "image/gif"
         return None
 
+    @staticmethod
+    def _normalize_reference_image(binary: bytes) -> bytes:
+        """Decode and re-encode references as clean baseline JPEGs.
+
+        The Venice queue can accept a data URL, but the downstream MiniMax
+        worker rejected the submitted references as unreadable. Re-encoding
+        strips unusual container metadata and avoids passing WebP/GIF payloads
+        through to the provider.
+        """
+        if PILImage is None:
+            raise RuntimeError(
+                "Pillow is required to validate and normalize R2V reference images."
+            )
+        try:
+            with PILImage.open(io.BytesIO(binary)) as source:
+                source.seek(0)
+                source.load()  # Force full decode now, before submitting the job.
+                image = PILImageOps.exif_transpose(source) if PILImageOps else source.copy()
+                if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                    rgba = image.convert("RGBA")
+                    background = PILImage.new("RGB", rgba.size, (255, 255, 255))
+                    background.paste(rgba, mask=rgba.getchannel("A"))
+                    image = background
+                else:
+                    image = image.convert("RGB")
+                output = io.BytesIO()
+                image.save(output, format="JPEG", quality=92, optimize=True, progressive=False)
+                normalized = output.getvalue()
+                if not normalized.startswith(b"\xff\xd8\xff"):
+                    raise ValueError("JPEG encoder returned an invalid image.")
+                return normalized
+        except Exception as exc:
+            raise ValueError(f"Reference image cannot be decoded or normalized: {exc}") from exc
+
     @app_commands.command(
         name="r2v",
         description="Create a reference-to-video clip with MiniMax, Seedance or WAN 3.0.",
@@ -1645,8 +1686,19 @@ class VeniceVideoCog(commands.Cog):
                 image_error = check_source_image_for_model(model_id, binary)
                 if image_error:
                     raise ValueError(f"Image {index}: {image_error}")
+
+                original_bytes = len(binary)
+                original_mime = mime or self._minimax_image_mime(binary) or "unknown"
+                # Send a freshly decoded JPEG to the provider instead of the
+                # original cached container (the current failure reports an
+                # unreadable reference image during downstream processing).
+                binary = self._normalize_reference_image(binary)
                 image_data_urls.append(bytes_to_data_url(binary))
-                logger.info("[R2V %s] STAGE=image_ready index=%d bytes=%d", trace_id, index, len(binary))
+                logger.info(
+                    "[R2V %s] STAGE=image_ready index=%d source_mime=%s "
+                    "source_bytes=%d payload_mime=image/jpeg payload_bytes=%d",
+                    trace_id, index, original_mime, original_bytes, len(binary)
+                )
             if audio_url:
                 binary, mime = await self._download_r2v_url(audio_url, role="audio")
                 audio_data_url = self._minimax_audio_data_url(binary, mime)
