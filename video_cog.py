@@ -895,8 +895,27 @@ class VeniceVideoCog(commands.Cog):
                         continue
 
                     if response.status >= 400:
-                        _ = await response.text()
+                        error_body = await response.text()
+                        logger.error(
+                            "[VID %s] STAGE=poll_http_error status=%s "
+                            "elapsed=%ss url=%s queue_id=%s model=%s body=%s",
+                            request_id, response.status, elapsed_sec,
+                            VENICE_VIDEO_RETRIEVE_URL, queue_id, model_id,
+                            sanitize_error_text(error_body, 1800),
+                        )
 
+                        # A 4xx response means the retrieve request itself was
+                        # rejected. Retrying the identical request every few
+                        # seconds cannot fix it, so stop and expose the
+                        # provider's explanation instead of silently polling
+                        # until the render deadline.
+                        if response.status == 400:
+                            detail = sanitize_error_text(error_body, 500)
+                            return None, None, (
+                                "Retrieve request rejected (400)"
+                                + (f": {detail}" if detail else
+                                   ". Check retrieve URL and request format.")
+                            )
                         if response.status >= 500:
                             total_5xx += 1
                             consecutive_5xx += 1
@@ -924,11 +943,21 @@ class VeniceVideoCog(commands.Cog):
 
                         consecutive_5xx, first_5xx_at = 0, None
                         if response.status in (401, 403):
-                            return None, None, "API authentication failed (401/403)."
+                            return None, None, (
+                                "API authentication failed "
+                                f"({response.status}): "
+                                f"{sanitize_error_text(error_body, 300)}"
+                            )
                         if response.status == 404:
-                            return None, None, "Retrieve endpoint not found (404)."
+                            return None, None, (
+                                "Retrieve endpoint not found (404): "
+                                f"{sanitize_error_text(error_body, 300)}"
+                            )
                         if response.status == 422:
-                            return None, None, "Retrieve request rejected (422)."
+                            return None, None, (
+                                "Retrieve request rejected (422): "
+                                f"{sanitize_error_text(error_body, 300)}"
+                            )
                         continue
 
                     consecutive_5xx, first_5xx_at = 0, None
