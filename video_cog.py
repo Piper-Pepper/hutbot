@@ -211,7 +211,10 @@ if hasattr(discord.ui, "Label"):
             self.prompt_input = discord.ui.TextInput(
                 style=discord.TextStyle.paragraph, required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
-                placeholder="Describe scene, motion and camera. Image tags are added automatically.")
+                default_value=("\n".join(
+                    f"@Image{i}" for i in range(1, len(self.selected_images) + 1)
+                ) + "\n\n") if self.selected_images else None,
+                placeholder="Describe scene, motion and camera. Reference labels are prefilled.")
             self.add_item(discord.ui.Label(text="Prompt", component=self.prompt_input))
             self.audio_url_input = None
             if spec.get("audio"):
@@ -235,13 +238,17 @@ if hasattr(discord.ui, "Label"):
 
         async def on_submit(self, interaction: discord.Interaction):
             spec = R2V_MODELS[self.model_key]
-            prompt = str(self.prompt_input.value or "").strip()
-            prompt = re.sub(r"(?<!\S)@Image\d+(?!\S)", "", prompt).strip()
-            tags = " ".join(f"@Image{i}" for i in range(1, len(self.selected_images) + 1))
-            final_prompt = f"{prompt} {tags}" if prompt else tags
+            # Keep the prompt exactly as the user composed it. The @ImageN
+            # labels are prefilled in the modal so the user can position them
+            # anywhere in the description; never strip or append them here.
+            final_prompt = str(self.prompt_input.value or "").strip()
+            if not final_prompt:
+                await interaction.response.send_message(
+                    "Please enter a prompt.", ephemeral=True)
+                return
             if len(final_prompt) > int(spec["prompt_limit"]):
                 await interaction.response.send_message(
-                    f"Prompt plus automatic image tags exceeds the {spec['prompt_limit']:,} character limit.",
+                    f"Prompt exceeds the {spec['prompt_limit']:,} character limit.",
                     ephemeral=True)
                 return
             urls = [str(x["source_url"]) for x in self.selected_images]
@@ -316,13 +323,13 @@ class R2VLibraryImageModal(discord.ui.Modal):
             return
         name, url = str(self.name_input.value).strip(), str(self.url_input.value).strip()
         try:
-            await self.cog._download_r2v_url(url, role="image")
+            binary, mime = await self.cog._download_r2v_url(url, role="image")
             if self.image:
                 await self.cog.r2v_projects.update_library_image(
-                    interaction.guild.id, interaction.user.id, int(self.image["image_id"]), name, url)
+                    interaction.guild.id, interaction.user.id, int(self.image["image_id"]), name, url, binary, mime)
             else:
                 await self.cog.r2v_projects.add_library_image(
-                    interaction.guild.id, interaction.user.id, name, url)
+                    interaction.guild.id, interaction.user.id, name, url, binary, mime)
         except Exception as exc:
             await interaction.response.send_message(
                 f"Could not save image: {sanitize_error_text(str(exc), 300)}", ephemeral=True)
@@ -1532,8 +1539,23 @@ class VeniceVideoCog(commands.Cog):
         image_data_urls = []
         audio_data_url = None
         try:
+            library_images = list(library_images or [])
             for index, url in enumerate(image_urls, 1):
-                binary, mime = await self._download_r2v_url(url, role="image")
+                item = library_images[index - 1] if index <= len(library_images) else {}
+                image_id = item.get("image_id")
+                cached = None
+                if image_id and interaction.guild:
+                    cached = await self.r2v_projects.read_library_image_cache(
+                        interaction.guild.id, member.id, int(image_id))
+                if cached:
+                    binary, mime = cached
+                else:
+                    # Backward compatibility: older library entries only have a URL.
+                    # Fetch once, then persist locally for all future renders.
+                    binary, mime = await self._download_r2v_url(url, role="image")
+                    if image_id and interaction.guild:
+                        await self.r2v_projects.cache_library_image(
+                            interaction.guild.id, member.id, int(image_id), binary, mime)
                 image_error = check_source_image_for_model(model_id, binary)
                 if image_error:
                     raise ValueError(f"Image {index}: {image_error}")
