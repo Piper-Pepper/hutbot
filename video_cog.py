@@ -6,7 +6,7 @@ import json
 import ipaddress
 import socket
 import io
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import logging
 import mimetypes
 import os
@@ -1634,6 +1634,23 @@ class VeniceVideoCog(commands.Cog):
                 raise ValueError("Audio URL must contain an MP3 or WAV file.")
         return data, "audio/wav" if mime in {"audio/wav", "audio/x-wav"} else "audio/mpeg"
 
+    @staticmethod
+    def _discord_png_fallback_url(url: str) -> Optional[str]:
+        """Ask Discord's CDN to transcode a WebP reference to PNG.
+
+        This avoids relying on the host's Pillow/libwebp animation decoder,
+        which may be missing or incompatible in some deployment images.
+        The library's original URL is never changed or persisted.
+        """
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host not in {"media.discordapp.net", "cdn.discordapp.com"}:
+            return None
+        query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+                 if key.lower() != "format"]
+        query.append(("format", "png"))
+        return urlunparse(parsed._replace(query=urlencode(query)))
+
     async def _process_r2v_submission(
         self, interaction: discord.Interaction, model_key: str, prompt: str, aspect_value: str,
         duration: int, resolution: str, image_urls: list[str], audio_url: Optional[str] = None,
@@ -1691,9 +1708,31 @@ class VeniceVideoCog(commands.Cog):
                 original_bytes = len(binary)
                 original_mime = mime or self._minimax_image_mime(binary) or "unknown"
                 # Send a freshly decoded JPEG to the provider instead of the
-                # original cached container (the current failure reports an
-                # unreadable reference image during downstream processing).
-                binary = self._normalize_reference_image(binary)
+                # original container. If Pillow cannot decode a Discord WebP
+                # (commonly a host libwebp/animation-decoder mismatch), ask
+                # Discord's CDN for the same image as PNG and retry in memory.
+                try:
+                    binary = self._normalize_reference_image(binary)
+                except ValueError as normalize_exc:
+                    fallback_url = self._discord_png_fallback_url(url) if original_mime == "image/webp" else None
+                    if not fallback_url:
+                        raise
+                    logger.warning(
+                        "[R2V %s] STAGE=webp_png_fallback index=%d reason=%s",
+                        trace_id, index, str(normalize_exc)[:180]
+                    )
+                    fallback_binary, fallback_mime = await self._download_r2v_url(
+                        fallback_url, role="image"
+                    )
+                    fallback_error = check_source_image_for_model(model_id, fallback_binary)
+                    if fallback_error:
+                        raise ValueError(f"Image {index}: {fallback_error}")
+                    binary = self._normalize_reference_image(fallback_binary)
+                    logger.info(
+                        "[R2V %s] STAGE=webp_png_fallback_done index=%d source_mime=%s "
+                        "source_bytes=%d payload_bytes=%d",
+                        trace_id, index, fallback_mime, len(fallback_binary), len(binary)
+                    )
                 image_data_urls.append(bytes_to_data_url(binary))
                 logger.info(
                     "[R2V %s] STAGE=image_ready index=%d source_mime=%s "
