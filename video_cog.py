@@ -211,7 +211,7 @@ if hasattr(discord.ui, "Label"):
             self.prompt_input = discord.ui.TextInput(
                 style=discord.TextStyle.paragraph, required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
-                default=("\n".join(
+                default_value=("\n".join(
                     f"@Image{i}" for i in range(1, len(self.selected_images) + 1)
                 ) + "\n\n") if self.selected_images else None,
                 placeholder="Describe scene, motion and camera. Reference labels are prefilled.")
@@ -237,6 +237,9 @@ if hasattr(discord.ui, "Label"):
             self.add_item(discord.ui.Label(text="Duration", component=self.duration_select))
 
         async def on_submit(self, interaction: discord.Interaction):
+            r2v_started = asyncio.get_running_loop().time()
+            logger.info("[R2V] STAGE=modal_submit user=%s model=%s selected_images=%d",
+                        interaction.user.id, self.model_key, len(self.selected_images))
             spec = R2V_MODELS[self.model_key]
             # Keep the prompt exactly as the user composed it. The @ImageN
             # labels are prefilled in the modal so the user can position them
@@ -255,8 +258,13 @@ if hasattr(discord.ui, "Label"):
             audio = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
             aspect = self.aspect_select.values[0] if self.aspect_select.values else spec.get("default_aspect", "16:9")
             duration = int(self.duration_select.values[0]) if self.duration_select.values else spec["durations"][0]
+            logger.info("[R2V] STAGE=modal_validated model=%s prompt_chars=%d images=%d audio=%s aspect=%s duration=%s elapsed=%.2fs",
+                        self.model_key, len(final_prompt), len(urls), bool(audio), aspect, duration,
+                        asyncio.get_running_loop().time() - r2v_started)
             if self.model_key == "minimax":
+                logger.info("[R2V] STAGE=discord_defer_begin model=%s", self.model_key)
                 await interaction.response.defer(ephemeral=True, thinking=True)
+                logger.info("[R2V] STAGE=discord_defer_done model=%s", self.model_key)
                 await self.cog._process_r2v_submission(
                     interaction, self.model_key, final_prompt, aspect, duration,
                     spec["default_resolution"], urls, audio or None, library_images=self.selected_images)
@@ -295,7 +303,10 @@ if hasattr(discord.ui, "Label"):
                 content=f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Resolution: **{self.resolution}**\nPress **Start rendering**.", view=self)
         @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success)
         async def start_rendering(self, interaction, button):
+            logger.info("[R2V] STAGE=resolution_start_click user=%s model=%s resolution=%s images=%d",
+                        interaction.user.id, self.model_key, self.resolution, len(self.image_urls))
             await interaction.response.defer(ephemeral=True, thinking=True)
+            logger.info("[R2V] STAGE=resolution_start_deferred model=%s", self.model_key)
             await self.cog._process_r2v_submission(
                 interaction, self.model_key, self.prompt, self.aspect_value,
                 self.duration, self.resolution, self.image_urls, self.audio_url,
@@ -747,6 +758,9 @@ class VeniceVideoCog(commands.Cog):
         variants = image_variants if image_variants else [{}]
         timeout = aiohttp.ClientTimeout(total=90, connect=10, sock_read=70)
         last_error = "Queue request failed."
+        logger.info("[VID %s] STAGE=queue_begin model=%s resolution=%s duration=%s aspect=%s variants=%d payload_keys=%s prompt_chars=%d",
+                    request_id, model_id, resolution, seconds, base_payload.get("aspect_ratio", "-"),
+                    len(variants), sorted(set(base_payload).union(*(v.keys() for v in variants))), len(prompt or ""))
 
         for attempt in range(2):
             for variant_idx, variant in enumerate(variants):
@@ -757,6 +771,8 @@ class VeniceVideoCog(commands.Cog):
                         json=payload, timeout=timeout,
                     ) as resp:
                         text = await resp.text()
+                        logger.info("[VID %s] STAGE=queue_response status=%s body=%s",
+                                    request_id, resp.status, sanitize_error_text(text, 1200))
                         logger.info(
                             "[VID %s] queue status=%s try=%s variant=%s model=%s "
                             "res=%s dur=%ss ar=%s",
@@ -869,6 +885,8 @@ class VeniceVideoCog(commands.Cog):
                     json={"model": model_id, "queue_id": queue_id}, timeout=timeout,
                 ) as response:
                     ctype = (response.headers.get("content-type") or "").lower()
+                    logger.info("[VID %s] STAGE=poll_response status=%s content_type=%s elapsed=%ss",
+                                request_id, response.status, ctype or "unknown", elapsed_sec)
 
                     if response.status == 429:
                         t429 = await response.text()
@@ -947,6 +965,9 @@ class VeniceVideoCog(commands.Cog):
                         continue
 
                     status = str(data.get("status", "")).lower()
+                    logger.info("[VID %s] STAGE=provider_status status=%s elapsed=%ss response_keys=%s",
+                                request_id, status or "missing", elapsed_sec,
+                                sorted(data.keys()) if isinstance(data, dict) else "non-dict")
                     avg_ms = safe_int(data.get("average_execution_time", 0), 0)
                     exec_ms = safe_int(data.get("execution_duration", 0), 0)
                     if exec_ms <= 0:
@@ -1023,10 +1044,14 @@ class VeniceVideoCog(commands.Cog):
                         last_percent = percent
 
             except asyncio.TimeoutError:
+                logger.warning("[VID %s] STAGE=poll_timeout elapsed=%ss", request_id, elapsed_sec)
                 continue
             except Exception:
+                logger.exception("[VID %s] STAGE=poll_exception elapsed=%ss", request_id, elapsed_sec)
                 continue
 
+        logger.error("[VID %s] STAGE=poll_deadline queue_id=%s elapsed=%.1fs",
+                     request_id, queue_id, (utc_now() - started).total_seconds())
         return None, None, "Generation timed out."
 
     # ---------- shared render core ----------
@@ -1081,6 +1106,8 @@ class VeniceVideoCog(commands.Cog):
             await self._cleanup_progress_leaks(target_channel, keep_ids=set(), limit=20)
 
         try:
+            logger.info("[VID] STAGE=render_orchestration_begin user=%s model=%s seconds=%s image_variants=%d resolution=%s",
+                        interaction.user.id, model_id, seconds, len(image_variants or []), resolution_override or "default")
             log_memory_usage("render-start")
 
             progress_message = await target_channel.send(
@@ -1089,6 +1116,8 @@ class VeniceVideoCog(commands.Cog):
                     "Sending queue request...", state_q, model_id)
             )
             keep_ids.add(progress_message.id)
+            logger.info("[VID] STAGE=progress_message_sent message_id=%s channel_id=%s",
+                        progress_message.id, getattr(target_channel, "id", None))
 
             queue_id, queue_response, queue_error, request_id = await self._queue_render(
                 model_id=model_id, prompt=prompt, seconds=seconds,
@@ -1096,6 +1125,7 @@ class VeniceVideoCog(commands.Cog):
                 resolution_override=resolution_override,
             )
             if not queue_id:
+                logger.error("[VID %s] STAGE=queue_failed error=%s", request_id, sanitize_error_text(queue_error or "unknown", 1000))
                 await send_ephemeral(
                     interaction,
                     f"❌ Render failed: "
@@ -1108,6 +1138,7 @@ class VeniceVideoCog(commands.Cog):
                 if isinstance(qdu, str):
                     queue_download_url = qdu
 
+            logger.info("[VID %s] STAGE=queue_accepted queue_id=%s", request_id, queue_id)
             await self._safe_edit_progress(
                 progress_message,
                 self._progress_embed(
@@ -1124,6 +1155,7 @@ class VeniceVideoCog(commands.Cog):
             )
 
             if not media_path:
+                logger.error("[VID %s] STAGE=result_missing error=%s", request_id, sanitize_error_text(error_message or "unknown", 1000))
                 await send_ephemeral(
                     interaction,
                     f"❌ Render failed: "
@@ -1133,6 +1165,8 @@ class VeniceVideoCog(commands.Cog):
                 await send_ephemeral(interaction, "❌ Provider returned non-video output.")
                 return False
 
+            logger.info("[VID %s] STAGE=result_downloaded path=%s media_type=%s bytes=%s",
+                        request_id, media_path.name, media_type, file_size(media_path))
             log_memory_usage("download-done")
 
             guild = getattr(target_channel, "guild", None)
@@ -1168,6 +1202,8 @@ class VeniceVideoCog(commands.Cog):
                 if comp_note != "no compression needed":
                     note = f"🗜️ {comp_note}"
 
+            logger.info("[VID %s] STAGE=discord_upload_begin bytes=%s upload_limit=%s",
+                        request_id, file_size(upload_path), upload_limit)
             with open(upload_path, "rb") as fh:
                 video_post = await target_channel.send(
                     content=(f"{SERVER_ANIM_ICON} 🎬 **Video** • "
@@ -1179,6 +1215,7 @@ class VeniceVideoCog(commands.Cog):
                         users=True, roles=False, everyone=False),
                 )
             keep_ids.add(video_post.id)
+            logger.info("[VID %s] STAGE=discord_upload_done message_id=%s", request_id, video_post.id)
             await add_rating_reactions(video_post)
 
             quota_success = True
@@ -1406,6 +1443,9 @@ class VeniceVideoCog(commands.Cog):
     async def r2v(
         self, interaction: discord.Interaction, model: app_commands.Choice[str],
     ):
+        r2v_started = asyncio.get_running_loop().time()
+        logger.info("[R2V] STAGE=slash_command user=%s guild=%s model=%s",
+                    interaction.user.id, getattr(interaction.guild, "id", None), model.value)
         member = interaction.user
         if not interaction.guild or not isinstance(member, discord.Member):
             await send_ephemeral(interaction, "❌ `/r2v` can only be used inside the server.")
@@ -1422,7 +1462,11 @@ class VeniceVideoCog(commands.Cog):
         if model.value not in R2V_MODELS:
             await send_ephemeral(interaction, "❌ Unknown R2V model selection.")
             return
+        logger.info("[R2V] STAGE=library_lookup_begin user=%s guild=%s",
+                    interaction.user.id, interaction.guild.id)
         images = await self.r2v_projects.list_library_images(interaction.guild.id, interaction.user.id)
+        logger.info("[R2V] STAGE=library_lookup_done user=%s images=%d elapsed=%.2fs",
+                    interaction.user.id, len(images), asyncio.get_running_loop().time() - r2v_started)
         if not images:
             await interaction.response.send_message(
                 "Your R2V image library is empty. Add images first with `/r2v_image_add`.",
@@ -1461,7 +1505,9 @@ class VeniceVideoCog(commands.Cog):
 
     async def _download_r2v_url(self, url: str, *, role: str) -> tuple[bytes, str]:
         """Fetch a public direct media URL with size, scheme and SSRF checks."""
+        started = asyncio.get_running_loop().time()
         parsed = urlparse(url)
+        logger.info("[R2V] STAGE=media_download_begin role=%s host=%s", role, parsed.hostname or "unknown")
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("Only public http:// or https:// media URLs are accepted.")
         host = parsed.hostname.rstrip(".").lower()
@@ -1488,6 +1534,8 @@ class VeniceVideoCog(commands.Cog):
                 raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
         if not data:
             raise ValueError("The media URL returned an empty file.")
+        logger.info("[R2V] STAGE=media_download_done role=%s bytes=%d mime=%s elapsed=%.2fs",
+                    role, len(data), mime or "unknown", asyncio.get_running_loop().time() - started)
         if role == "image":
             detected = self._minimax_image_mime(data)
             if not detected:
@@ -1507,9 +1555,14 @@ class VeniceVideoCog(commands.Cog):
         duration: int, resolution: str, image_urls: list[str], audio_url: Optional[str] = None,
         library_images: Optional[list[dict[str, Any]]] = None,
     ):
+        started = asyncio.get_running_loop().time()
+        trace_id = uuid.uuid4().hex[:8]
         spec = R2V_MODELS[model_key]
         model_id = spec["id"]
         member = interaction.user
+        logger.info("[R2V %s] STAGE=submission_begin user=%s model_key=%s model_id=%s images=%d audio=%s aspect=%s duration=%s resolution=%s prompt_chars=%d",
+                    trace_id, member.id, model_key, model_id, len(image_urls), bool(audio_url),
+                    aspect_value, duration, resolution, len(prompt or ""))
         if not interaction.guild or not isinstance(member, discord.Member):
             await send_ephemeral(interaction, "❌ `/r2v` can only be used inside the server.")
             return
@@ -1540,6 +1593,7 @@ class VeniceVideoCog(commands.Cog):
         audio_data_url = None
         try:
             library_images = list(library_images or [])
+            logger.info("[R2V %s] STAGE=media_prepare_begin library_entries=%d", trace_id, len(library_images))
             for index, url in enumerate(image_urls, 1):
                 item = library_images[index - 1] if index <= len(library_images) else {}
                 image_id = item.get("image_id")
@@ -1549,7 +1603,10 @@ class VeniceVideoCog(commands.Cog):
                         interaction.guild.id, member.id, int(image_id))
                 if cached:
                     binary, mime = cached
+                    logger.info("[R2V %s] STAGE=image_cache_hit index=%d image_id=%s bytes=%d mime=%s",
+                                trace_id, index, image_id, len(binary), mime)
                 else:
+                    logger.info("[R2V %s] STAGE=image_cache_miss index=%d image_id=%s", trace_id, index, image_id)
                     # Backward compatibility: older library entries only have a URL.
                     # Fetch once, then persist locally for all future renders.
                     binary, mime = await self._download_r2v_url(url, role="image")
@@ -1560,14 +1617,20 @@ class VeniceVideoCog(commands.Cog):
                 if image_error:
                     raise ValueError(f"Image {index}: {image_error}")
                 image_data_urls.append(bytes_to_data_url(binary))
+                logger.info("[R2V %s] STAGE=image_ready index=%d bytes=%d", trace_id, index, len(binary))
             if audio_url:
                 binary, mime = await self._download_r2v_url(audio_url, role="audio")
                 audio_data_url = self._minimax_audio_data_url(binary, mime)
+                logger.info("[R2V %s] STAGE=audio_ready bytes=%d mime=%s", trace_id, len(binary), mime)
+            logger.info("[R2V %s] STAGE=media_prepare_done images=%d audio=%s elapsed=%.2fs",
+                        trace_id, len(image_data_urls), bool(audio_data_url), asyncio.get_running_loop().time() - started)
         except Exception as exc:
+            logger.exception("[R2V %s] STAGE=media_prepare_failed", trace_id)
             await send_ephemeral(interaction, f"❌ Could not load reference media: {sanitize_error_text(str(exc), 400)}")
             return
 
         try:
+            logger.info("[R2V %s] STAGE=project_create_begin", trace_id)
             project_id = await self.r2v_projects.create_project(
                 guild_id=interaction.guild.id, user_id=member.id, channel_id=interaction.channel.id,
                 model_key=model_key, model_id=model_id, prompt=final_prompt,
@@ -1584,12 +1647,16 @@ class VeniceVideoCog(commands.Cog):
             if audio_url:
                 await self.r2v_projects.save_reference(project_id, len(image_urls) + 1, "audio", audio_url)
             await self.r2v_projects.update_status(project_id, "ready")
+            logger.info("[R2V %s] STAGE=project_ready project_id=%s references=%d elapsed=%.2fs",
+                        trace_id, project_id, len(image_urls) + bool(audio_url), asyncio.get_running_loop().time() - started)
         except Exception as exc:
             logger.exception("R2V URL project persistence failed")
             await send_ephemeral(interaction, "❌ Could not save this R2V project. The render was not started.")
             return
 
         reference_payload: dict[str, Any] = {"reference_image_urls": image_data_urls}
+        logger.info("[R2V %s] STAGE=render_call_begin model=%s image_count=%d image_payload_chars=%d audio=%s",
+                    trace_id, model_id, len(image_data_urls), sum(len(x) for x in image_data_urls), bool(audio_data_url))
         if audio_data_url:
             reference_payload["reference_audio_urls"] = [audio_data_url]
         try:
@@ -1599,7 +1666,11 @@ class VeniceVideoCog(commands.Cog):
                 image_variants=[reference_payload], kind="video", resolution_override=resolution,
             )
             await self.r2v_projects.update_status(project_id, "completed" if render_ok else "failed")
+            logger.info("[R2V %s] STAGE=render_call_done result=%s total_elapsed=%.2fs",
+                        trace_id, "success" if render_ok else "failed", asyncio.get_running_loop().time() - started)
         except Exception as exc:
+            logger.exception("[R2V %s] STAGE=render_call_exception total_elapsed=%.2fs",
+                             trace_id, asyncio.get_running_loop().time() - started)
             with contextlib.suppress(Exception):
                 await self.r2v_projects.update_status(project_id, "failed", sanitize_error_text(str(exc), 500))
             raise
