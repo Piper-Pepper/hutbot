@@ -211,7 +211,7 @@ if hasattr(discord.ui, "Label"):
             self.prompt_input = discord.ui.TextInput(
                 style=discord.TextStyle.paragraph, required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
-                default_value=("\n".join(
+                default=("\n".join(
                     f"@Image{i}" for i in range(1, len(self.selected_images) + 1)
                 ) + "\n\n") if self.selected_images else None,
                 placeholder="Describe scene, motion and camera. Reference labels are prefilled.")
