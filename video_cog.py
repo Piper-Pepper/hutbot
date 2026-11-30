@@ -50,7 +50,6 @@ from venice_shared import (
     check_source_image_for_model,
     cleanup_temp_files,
     codeblock_safe,
-    compress_video_file,
     estimate_render_seconds,
     extract_urls_from_payload,
     file_looks_like_image,
@@ -192,6 +191,40 @@ def _adaptive_budget_for(model_id: str, seconds: int) -> int:
         VIDEO_HARD_TIMEOUT_SECONDS,
         max(VIDEO_ADAPTIVE_TIMEOUT_SECONDS, scaled + VIDEO_ADAPTIVE_BASE_OVERHEAD),
     )
+
+
+
+def _split_file_for_total_commander(
+    source_path: Path,
+    part_size: int,
+) -> list[Path]:
+    """Split a file byte-for-byte into Total Commander .001, .002, ... parts."""
+    if part_size <= 0:
+        raise ValueError("Part size must be greater than zero.")
+
+    parts: list[Path] = []
+    try:
+        with open(source_path, "rb") as source:
+            index = 1
+            while True:
+                chunk = source.read(part_size)
+                if not chunk:
+                    break
+
+                temp_base = temp_path("vpart", "bin")
+                part_path = temp_base.with_name(f"{temp_base.name}.{index:03d}")
+                with open(part_path, "wb") as target:
+                    target.write(chunk)
+                parts.append(part_path)
+                index += 1
+
+        if not parts:
+            raise ValueError("The source video is empty.")
+        return parts
+    except Exception:
+        for part_path in parts:
+            cleanup_temp_files(part_path)
+        raise
 
 
 def _poll_interval_for(model_id: str, seconds: int) -> float:
@@ -1334,6 +1367,7 @@ class VeniceVideoCog(commands.Cog):
         keep_ids: set[int] = set()
         media_path: Optional[Path] = None
         upload_path: Optional[Path] = None
+        split_parts: list[Path] = []
 
         if isinstance(target_channel, (discord.TextChannel, discord.Thread)):
             await self._cleanup_progress_leaks(target_channel, keep_ids=set(), limit=20)
@@ -1410,46 +1444,94 @@ class VeniceVideoCog(commands.Cog):
             upload_path = media_path
 
             if raw_size > upload_limit:
-                target = max(1024 * 1024, upload_limit - 512 * 1024)
+                # Leave headroom for Discord request overhead. File bytes are
+                # copied unchanged: no transcoding, compression, or remuxing.
+                part_size = max(1024 *  1024, upload_limit - 512 * 1024)
+                await self._safe_edit_progress(
+                    progress_message,
+                    self._progress_embed(
+                        interaction.user, prompt, 99, 0,
+                        f"Splitting original video into upload parts "
+                        f"({human_bytes(part_size)} each, lossless)...",
+                        state_q, model_id),
+                )
+                split_parts = await asyncio.to_thread(
+                    _split_file_for_total_commander, media_path, part_size)
 
-                async def _cb(text: str):
-                    await self._safe_edit_progress(
-                        progress_message,
-                        self._progress_embed(
-                            interaction.user, prompt, 99, 0,
-                            text, state_q, model_id),
+                total_parts = len(split_parts)
+                note = (
+                    f"📦 Original video split into **{total_parts} parts** "
+                    f"without re-encoding. Download every attachment, keep all "
+                    f"parts in the same folder, then select `AI_video.mp4.001` "
+                    f"in Total Commander and choose **Files → Combine files**."
+                )
+                logger.info(
+                    "[VID %s] STAGE=video_split_done original_bytes=%s "
+                    "part_size=%s parts=%s",
+                    request_id, raw_size, part_size, total_parts,
+                )
+
+                video_post = None
+                for part_index, part_path in enumerate(split_parts, start=1):
+                    part_filename = f"AI_video.mp4.{part_index:03d}"
+                    part_bytes = file_size(part_path)
+                    logger.info(
+                        "[VID %s] STAGE=discord_upload_part_begin "
+                        "part=%s/%s bytes=%s filename=%s limit=%s",
+                        request_id, part_index, total_parts, part_bytes,
+                        part_filename, upload_limit,
+                    )
+                    part_content = (
+                        f"{SERVER_ANIM_ICON} 🎬 **Video parts** • "
+                        f"{interaction.user.mention} • "
+                        f"Part **{part_index}/{total_parts}**"
+                    )
+                    first_part = part_index == 1
+                    with open(part_path, "rb") as fh:
+                        part_post = await target_channel.send(
+                            content=part_content,
+                            embed=(self._result_embed(
+                                prompt, seconds, model_id, guild_icon_url,
+                                note, resolution_override) if first_part else None),
+                            file=discord.File(fh, filename=part_filename),
+                            allowed_mentions=discord.AllowedMentions(
+                                users=True, roles=False, everyone=False),
+                        )
+                    keep_ids.add(part_post.id)
+                    if video_post is None:
+                        video_post = part_post
+                    logger.info(
+                        "[VID %s] STAGE=discord_upload_part_done "
+                        "part=%s/%s message_id=%s",
+                        request_id, part_index, total_parts, part_post.id,
                     )
 
-                compressed, comp_note = await compress_video_file(
-                    media_path, target, float(seconds), progress_cb=_cb)
+                if video_post is None:
+                    raise RuntimeError("Video split produced no upload parts.")
+                await add_rating_reactions(video_post)
 
-                if compressed is None:
-                    await send_ephemeral(
-                        interaction,
-                        f"❌ Video too large ({human_bytes(raw_size)} > "
-                        f"{human_bytes(upload_limit)}) and compression failed: "
-                        f"{comp_note}.\nTry a shorter duration.")
-                    return False
-
-                upload_path = compressed
-                if comp_note != "no compression needed":
-                    note = f"🗜️ {comp_note}"
-
-            logger.info("[VID %s] STAGE=discord_upload_begin bytes=%s upload_limit=%s",
-                        request_id, file_size(upload_path), upload_limit)
-            with open(upload_path, "rb") as fh:
-                video_post = await target_channel.send(
-                    content=(f"{SERVER_ANIM_ICON} 🎬 **Video** • "
-                             f"{interaction.user.mention} • ▶ **CLICK TO PLAY**"),
-                    embed=self._result_embed(
-                        prompt, seconds, model_id, guild_icon_url, note, resolution_override),
-                    file=discord.File(fh, filename="AI_video.mp4"),
-                    allowed_mentions=discord.AllowedMentions(
-                        users=True, roles=False, everyone=False),
+            else:
+                logger.info(
+                    "[VID %s] STAGE=discord_upload_begin bytes=%s upload_limit=%s",
+                    request_id, raw_size, upload_limit,
                 )
-            keep_ids.add(video_post.id)
-            logger.info("[VID %s] STAGE=discord_upload_done message_id=%s", request_id, video_post.id)
-            await add_rating_reactions(video_post)
+                with open(upload_path, "rb") as fh:
+                    video_post = await target_channel.send(
+                        content=(f"{SERVER_ANIM_ICON} 🎬 **Video** • "
+                                 f"{interaction.user.mention} • ▶ **CLICK TO PLAY**"),
+                        embed=self._result_embed(
+                            prompt, seconds, model_id, guild_icon_url,
+                            note, resolution_override),
+                        file=discord.File(fh, filename="AI_video.mp4"),
+                        allowed_mentions=discord.AllowedMentions(
+                            users=True, roles=False, everyone=False),
+                    )
+                keep_ids.add(video_post.id)
+                logger.info(
+                    "[VID %s] STAGE=discord_upload_done message_id=%s",
+                    request_id, video_post.id,
+                )
+                await add_rating_reactions(video_post)
 
             quota_success = True
             info = await self.get_remaining_info(interaction.guild.id, interaction.user)
@@ -1477,6 +1559,8 @@ class VeniceVideoCog(commands.Cog):
             cleanup_temp_files(media_path)
             if upload_path and upload_path != media_path:
                 cleanup_temp_files(upload_path)
+            for part_path in split_parts:
+                cleanup_temp_files(part_path)
 
             await self._safe_delete_message(progress_message)
             await self._end_global()
