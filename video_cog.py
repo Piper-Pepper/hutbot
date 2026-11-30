@@ -211,11 +211,12 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 # multiple resolutions, because Discord modals allow at most five components.
 if hasattr(discord.ui, "Label"):
     class R2VModal(discord.ui.Modal):
-        def __init__(self, cog, model_key: str, selected_images: list[dict[str, Any]]):
+        def __init__(self, cog, model_key: str, selected_images: list[dict[str, Any]], cache_token: str):
             spec = R2V_MODELS[model_key]
             super().__init__(title=f"{spec['label']} · R2V Setup", timeout=300)
             self.cog, self.model_key = cog, model_key
             self.selected_images = list(selected_images)
+            self.cache_token = cache_token
             self.prompt_input = discord.ui.TextInput(
                 style=discord.TextStyle.paragraph, required=True,
                 max_length=min(4000, int(spec["prompt_limit"])),
@@ -269,13 +270,22 @@ if hasattr(discord.ui, "Label"):
             logger.info("[R2V] STAGE=modal_validated model=%s prompt_chars=%d images=%d audio=%s aspect=%s duration=%s elapsed=%.2fs",
                         self.model_key, len(final_prompt), len(urls), bool(audio), aspect, duration,
                         asyncio.get_running_loop().time() - r2v_started)
+            prepared_images = self.cog._consume_r2v_prepared_session(
+                self.cache_token, interaction.user.id, self.model_key
+            )
+            if prepared_images is None:
+                await interaction.response.send_message(
+                    "❌ The prepared image session expired. Please select the images again.",
+                    ephemeral=True)
+                return
             if self.model_key == "minimax":
                 logger.info("[R2V] STAGE=discord_defer_begin model=%s", self.model_key)
                 await interaction.response.defer(ephemeral=True, thinking=True)
                 logger.info("[R2V] STAGE=discord_defer_done model=%s", self.model_key)
                 await self.cog._process_r2v_submission(
                     interaction, self.model_key, final_prompt, aspect, duration,
-                    spec["default_resolution"], urls, audio or None, library_images=self.selected_images)
+                    spec["default_resolution"], urls, audio or None, library_images=self.selected_images,
+                    prepared_images=prepared_images)
             else:
                 await interaction.response.send_message(
                     f"🎞️ **{spec['label']}** · Choose output resolution:", ephemeral=True,
@@ -283,15 +293,16 @@ if hasattr(discord.ui, "Label"):
                         cog=self.cog, model_key=self.model_key, prompt=final_prompt,
                         aspect_value=aspect, duration=duration, image_urls=urls,
                         audio_url=audio or None, owner_id=interaction.user.id,
-                        library_images=self.selected_images))
+                        library_images=self.selected_images, prepared_images=prepared_images))
     class R2VResolutionView(discord.ui.View):
         def __init__(self, *, cog, model_key, prompt, aspect_value, duration,
-                     image_urls, audio_url, owner_id, library_images=None):
+                     image_urls, audio_url, owner_id, library_images=None, prepared_images=None):
             super().__init__(timeout=300)
             self.cog, self.model_key, self.prompt = cog, model_key, prompt
             self.aspect_value, self.duration = aspect_value, duration
             self.image_urls, self.audio_url, self.owner_id = list(image_urls), audio_url, owner_id
             self.library_images = list(library_images or [])
+            self.prepared_images = list(prepared_images or [])
             spec = R2V_MODELS[model_key]
             self.resolution = spec["default_resolution"]
             self.resolution_select = discord.ui.Select(
@@ -315,11 +326,14 @@ if hasattr(discord.ui, "Label"):
                         interaction.user.id, self.model_key, self.resolution, len(self.image_urls))
             await interaction.response.defer(ephemeral=True, thinking=True)
             logger.info("[R2V] STAGE=resolution_start_deferred model=%s", self.model_key)
-            await self.cog._process_r2v_submission(
-                interaction, self.model_key, self.prompt, self.aspect_value,
-                self.duration, self.resolution, self.image_urls, self.audio_url,
-                library_images=self.library_images)
-            self.stop()
+            try:
+                await self.cog._process_r2v_submission(
+                    interaction, self.model_key, self.prompt, self.aspect_value,
+                    self.duration, self.resolution, self.image_urls, self.audio_url,
+                    library_images=self.library_images, prepared_images=self.prepared_images)
+            finally:
+                self.prepared_images.clear()
+                self.stop()
 else:
     R2VModal = None
 
@@ -357,6 +371,34 @@ class R2VLibraryImageModal(discord.ui.Modal):
             return
         await interaction.response.send_message(
             f"Saved **{discord.utils.escape_markdown(name)}** in your R2V library.", ephemeral=True)
+
+
+class R2VPreparedPreviewView(discord.ui.View):
+    """Ephemeral image proof-sheet; opens the prompt only after media is ready."""
+    def __init__(self, *, cog, owner_id, model_key, selected_images, cache_token):
+        super().__init__(timeout=300)
+        self.cog, self.owner_id, self.model_key = cog, owner_id, model_key
+        self.selected_images = list(selected_images)
+        self.cache_token = cache_token
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This prepared image set belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Open prompt form", style=discord.ButtonStyle.success, emoji="📝")
+    async def open_prompt(self, interaction, button):
+        session = self.cog._peek_r2v_prepared_session(self.cache_token, self.owner_id, self.model_key)
+        if session is None:
+            await interaction.response.send_message(
+                "❌ The prepared image session expired. Run `/r2v` again.", ephemeral=True)
+            self.stop()
+            return
+        await interaction.response.send_modal(
+            R2VModal(self.cog, self.model_key, self.selected_images, self.cache_token)
+        )
+        self.stop()
 
 
 class R2VImageSelectionView(discord.ui.View):
@@ -407,7 +449,37 @@ class R2VImageSelectionView(discord.ui.View):
         selected=self._ordered()
         if not selected or len(selected)>R2V_IMAGE_LIMITS[self.model_key]:
             await interaction.response.send_message("Select a valid number of images first.",ephemeral=True); return
-        await interaction.response.send_modal(R2VModal(self.cog,self.model_key,selected))
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            cache_token, prepared = await self.cog._prepare_r2v_image_session(
+                selected, self.model_key, self.owner_id
+            )
+        except Exception as exc:
+            logger.exception("[R2V] STAGE=pre_form_prepare_failed model=%s user=%s", self.model_key, self.owner_id)
+            await interaction.followup.send(
+                f"❌ Could not prepare the selected images: {sanitize_error_text(str(exc), 350)}",
+                ephemeral=True)
+            return
+        files = []
+        embeds = []
+        for index, item in enumerate(prepared, 1):
+            filename = f"r2v_reference_{index}.jpg"
+            files.append(discord.File(io.BytesIO(item["bytes"]), filename=filename))
+            embed = discord.Embed(
+                title=f"Image {index}: {discord.utils.escape_markdown(str(selected[index-1].get('name') or 'Reference'))}",
+                description=f"Ready · {item['width']} × {item['height']} · {len(item['bytes']):,} bytes",
+                color=discord.Color.green())
+            embed.set_image(url=f"attachment://{filename}")
+            embeds.append(embed)
+        view = R2VPreparedPreviewView(
+            cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
+            selected_images=selected, cache_token=cache_token)
+        await interaction.followup.send(
+            content=(f"✅ **{len(prepared)} reference image(s) loaded and prepared.**\n"
+                     "The numbered order below is the order used for `@Image1`, `@Image2`, etc. "
+                     "Open the prompt form when you're happy with the selection."),
+            embeds=embeds, files=files, view=view, ephemeral=True)
+        self.stop()
     async def _previous(self, interaction):
         self.page-=1; self._build()
         await interaction.response.edit_message(content=self._summary(),view=self)
@@ -483,6 +555,9 @@ class VeniceVideoCog(commands.Cog):
 
         self.video_quota = get_quota_store(VIDEO_QUOTA_FILE)
         self.r2v_projects = get_r2v_project_store()
+        # Short-lived, process-memory cache only. Canonical library entries remain URL-based.
+        self._r2v_prepared_sessions: dict[str, dict[str, Any]] = {}
+        self._r2v_prepared_session_ttl = 15 * 60
         self._starter_ready = False
 
     # ---------- lifecycle ----------
@@ -1651,10 +1726,101 @@ class VeniceVideoCog(commands.Cog):
         query.append(("format", "png"))
         return urlunparse(parsed._replace(query=urlencode(query)))
 
+    def _prune_r2v_prepared_sessions(self):
+        now = asyncio.get_running_loop().time()
+        expired = [token for token, session in self._r2v_prepared_sessions.items()
+                   if now - session["created_at"] > self._r2v_prepared_session_ttl]
+        for token in expired:
+            self._r2v_prepared_sessions.pop(token, None)
+        # Hard cap protects RAM if users repeatedly open the selection flow.
+        def cached_bytes():
+            return sum(
+                len(image.get("bytes", b""))
+                for session in self._r2v_prepared_sessions.values()
+                for image in session.get("images", [])
+            )
+        while len(self._r2v_prepared_sessions) > 20 or cached_bytes() > 128 * 1024 * 1024:
+            oldest = min(self._r2v_prepared_sessions,
+                         key=lambda key: self._r2v_prepared_sessions[key]["created_at"])
+            self._r2v_prepared_sessions.pop(oldest, None)
+
+    async def _prepare_r2v_image_session(self, selected_images, model_key, owner_id):
+        """Download, validate and normalize references before opening the prompt modal."""
+        self._prune_r2v_prepared_sessions()
+        model_id = R2V_MODELS[model_key]["id"]
+        prepared = []
+        total_bytes = 0
+        for index, item in enumerate(selected_images, 1):
+            url = str(item.get("source_url") or "").strip()
+            if not url:
+                raise ValueError(f"Image {index} has no source URL.")
+            binary, mime = await self._download_r2v_url(url, role="image")
+            image_error = check_source_image_for_model(model_id, binary)
+            if image_error:
+                raise ValueError(f"Image {index}: {image_error}")
+            original_mime = mime or self._minimax_image_mime(binary) or "unknown"
+            try:
+                normalized = self._normalize_reference_image(binary)
+            except ValueError as normalize_exc:
+                fallback_url = self._discord_png_fallback_url(url) if original_mime == "image/webp" else None
+                if not fallback_url:
+                    raise ValueError(f"Image {index} could not be decoded: {normalize_exc}") from normalize_exc
+                logger.warning("[R2V] STAGE=pre_form_webp_png_fallback index=%d reason=%s",
+                               index, str(normalize_exc)[:180])
+                fallback_binary, _ = await self._download_r2v_url(fallback_url, role="image")
+                fallback_error = check_source_image_for_model(model_id, fallback_binary)
+                if fallback_error:
+                    raise ValueError(f"Image {index}: {fallback_error}")
+                normalized = self._normalize_reference_image(fallback_binary)
+            # Read dimensions from the normalized JPEG for the preview metadata.
+            if PILImage is not None:
+                with PILImage.open(io.BytesIO(normalized)) as img:
+                    width, height = img.size
+            else:
+                width, height = 0, 0
+            total_bytes += len(normalized)
+            if total_bytes > 60 * 1024 * 1024:
+                raise ValueError("The selected references exceed the 60 MB temporary memory limit.")
+            prepared.append({
+                "bytes": normalized,
+                "mime": "image/jpeg",
+                "width": width,
+                "height": height,
+                "label": str(item.get("name") or f"Image {index}"),
+                "image_id": item.get("image_id"),
+                "source_url": url,
+            })
+            logger.info("[R2V] STAGE=pre_form_image_ready index=%d source_mime=%s source_bytes=%d payload_bytes=%d",
+                        index, original_mime, len(binary), len(normalized))
+        token = uuid.uuid4().hex
+        self._r2v_prepared_sessions[token] = {
+            "owner_id": int(owner_id), "model_key": model_key,
+            "created_at": asyncio.get_running_loop().time(), "images": prepared,
+        }
+        self._prune_r2v_prepared_sessions()
+        logger.info("[R2V] STAGE=pre_form_prepare_done user=%s model=%s images=%d bytes=%d token=%s",
+                    owner_id, model_key, len(prepared), total_bytes, token[:8])
+        return token, prepared
+
+    def _peek_r2v_prepared_session(self, token, owner_id, model_key):
+        self._prune_r2v_prepared_sessions()
+        session = self._r2v_prepared_sessions.get(token)
+        if not session or session["owner_id"] != int(owner_id) or session["model_key"] != model_key:
+            return None
+        return session
+
+    def _consume_r2v_prepared_session(self, token, owner_id, model_key):
+        session = self._peek_r2v_prepared_session(token, owner_id, model_key)
+        if session is None:
+            return None
+        self._r2v_prepared_sessions.pop(token, None)
+        return list(session["images"])
+
     async def _process_r2v_submission(
         self, interaction: discord.Interaction, model_key: str, prompt: str, aspect_value: str,
         duration: int, resolution: str, image_urls: list[str], audio_url: Optional[str] = None,
         library_images: Optional[list[dict[str, Any]]] = None,
+        prepared_images: Optional[list[dict[str, Any]]] = None,
     ):
         started = asyncio.get_running_loop().time()
         trace_id = uuid.uuid4().hex[:8]
@@ -1694,51 +1860,18 @@ class VeniceVideoCog(commands.Cog):
         audio_data_url = None
         try:
             library_images = list(library_images or [])
-            logger.info("[R2V %s] STAGE=media_prepare_begin library_entries=%d", trace_id, len(library_images))
-            for index, url in enumerate(image_urls, 1):
-                item = library_images[index - 1] if index <= len(library_images) else {}
-                image_id = item.get("image_id")
-                # Always fetch the current source URL. No persistent image cache:
-                # normalize only in memory for this render.
-                binary, mime = await self._download_r2v_url(url, role="image")
-                image_error = check_source_image_for_model(model_id, binary)
-                if image_error:
-                    raise ValueError(f"Image {index}: {image_error}")
-
-                original_bytes = len(binary)
-                original_mime = mime or self._minimax_image_mime(binary) or "unknown"
-                # Send a freshly decoded JPEG to the provider instead of the
-                # original container. If Pillow cannot decode a Discord WebP
-                # (commonly a host libwebp/animation-decoder mismatch), ask
-                # Discord's CDN for the same image as PNG and retry in memory.
-                try:
-                    binary = self._normalize_reference_image(binary)
-                except ValueError as normalize_exc:
-                    fallback_url = self._discord_png_fallback_url(url) if original_mime == "image/webp" else None
-                    if not fallback_url:
-                        raise
-                    logger.warning(
-                        "[R2V %s] STAGE=webp_png_fallback index=%d reason=%s",
-                        trace_id, index, str(normalize_exc)[:180]
-                    )
-                    fallback_binary, fallback_mime = await self._download_r2v_url(
-                        fallback_url, role="image"
-                    )
-                    fallback_error = check_source_image_for_model(model_id, fallback_binary)
-                    if fallback_error:
-                        raise ValueError(f"Image {index}: {fallback_error}")
-                    binary = self._normalize_reference_image(fallback_binary)
-                    logger.info(
-                        "[R2V %s] STAGE=webp_png_fallback_done index=%d source_mime=%s "
-                        "source_bytes=%d payload_bytes=%d",
-                        trace_id, index, fallback_mime, len(fallback_binary), len(binary)
-                    )
-                image_data_urls.append(bytes_to_data_url(binary))
-                logger.info(
-                    "[R2V %s] STAGE=image_ready index=%d source_mime=%s "
-                    "source_bytes=%d payload_mime=image/jpeg payload_bytes=%d",
-                    trace_id, index, original_mime, original_bytes, len(binary)
-                )
+            prepared_images = list(prepared_images or [])
+            if len(prepared_images) != len(image_urls):
+                raise ValueError("Prepared reference images are missing or no longer match the selection. Please run `/r2v` again.")
+            logger.info("[R2V %s] STAGE=prepared_cache_reuse images=%d", trace_id, len(prepared_images))
+            for index, item in enumerate(prepared_images, 1):
+                binary = item.get("bytes")
+                if not isinstance(binary, (bytes, bytearray)) or not binary:
+                    raise ValueError(f"Prepared image {index} is empty or invalid.")
+                image_data_urls.append(bytes_to_data_url(bytes(binary)))
+                logger.info("[R2V %s] STAGE=image_cache_ready index=%d label=%s payload_mime=%s payload_bytes=%d",
+                            trace_id, index, str(item.get("label") or f"Image {index}"),
+                            item.get("mime", "image/jpeg"), len(binary))
             if audio_url:
                 binary, mime = await self._download_r2v_url(audio_url, role="audio")
                 audio_data_url = self._minimax_audio_data_url(binary, mime)
