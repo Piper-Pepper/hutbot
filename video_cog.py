@@ -203,11 +203,10 @@ def _poll_interval_for(model_id: str, seconds: int) -> float:
 
 
 
-# discord.py 2.7+ provides native upload components in modals.
-# The model is selected by the slash command first. The following modal keeps
-# prompt, images, optional audio, duration and aspect ratio together.
-# Resolution is selected immediately after the modal for models that support
-# multiple resolutions, because Discord modals allow at most five components.
+# Keep the native Discord modal to supported text-input components only.
+# Aspect, duration and resolution are configured in the follow-up message view;
+# Discord modal component support varies by API/library version and Selects in
+# this modal prevented the modal from opening reliably.
 if hasattr(discord.ui, "Label"):
     class R2VModal(discord.ui.Modal):
         def __init__(self, cog, model_key: str, selected_images: list[dict[str, Any]], cache_token: str):
@@ -230,80 +229,71 @@ if hasattr(discord.ui, "Label"):
                     style=discord.TextStyle.short, required=False, max_length=1000,
                     placeholder="Optional direct MP3/WAV URL")
                 self.add_item(discord.ui.Label(text="Audio URL (optional)", component=self.audio_url_input))
-            self.aspect_select = discord.ui.Select(
-                placeholder="Aspect ratio", min_values=1, max_values=1,
-                options=[discord.SelectOption(
-                    label=("Adaptive · Follow references" if a == "adaptive" else a),
-                    value=a, default=(a == spec.get("default_aspect", "16:9")))
-                    for a in spec["aspects"]])
-            self.duration_select = discord.ui.Select(
-                placeholder="Clip duration", min_values=1, max_values=1,
-                options=[discord.SelectOption(label=f"{d} seconds", value=str(d),
-                    default=d == (5 if 5 in spec["durations"] else spec["durations"][0]))
-                    for d in spec["durations"]])
-            self.add_item(discord.ui.Label(text="Aspect ratio", component=self.aspect_select))
-            self.add_item(discord.ui.Label(text="Duration", component=self.duration_select))
 
         async def on_submit(self, interaction: discord.Interaction):
             r2v_started = asyncio.get_running_loop().time()
             logger.info("[R2V] STAGE=modal_submit user=%s model=%s selected_images=%d",
                         interaction.user.id, self.model_key, len(self.selected_images))
             spec = R2V_MODELS[self.model_key]
-            # Keep the prompt exactly as the user composed it. The @ImageN
-            # labels are prefilled in the modal so the user can position them
-            # anywhere in the description; never strip or append them here.
             final_prompt = str(self.prompt_input.value or "").strip()
             if not final_prompt:
-                await interaction.response.send_message(
-                    "Please enter a prompt.", ephemeral=True)
+                await interaction.response.send_message("Please enter a prompt.", ephemeral=True)
                 return
             if len(final_prompt) > int(spec["prompt_limit"]):
                 await interaction.response.send_message(
-                    f"Prompt exceeds the {spec['prompt_limit']:,} character limit.",
-                    ephemeral=True)
+                    f"Prompt exceeds the {spec['prompt_limit']:,} character limit.", ephemeral=True)
                 return
-            urls = [str(x["source_url"]) for x in self.selected_images]
-            audio = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
-            aspect = self.aspect_select.values[0] if self.aspect_select.values else spec.get("default_aspect", "16:9")
-            duration = int(self.duration_select.values[0]) if self.duration_select.values else spec["durations"][0]
-            logger.info("[R2V] STAGE=modal_validated model=%s prompt_chars=%d images=%d audio=%s aspect=%s duration=%s elapsed=%.2fs",
-                        self.model_key, len(final_prompt), len(urls), bool(audio), aspect, duration,
-                        asyncio.get_running_loop().time() - r2v_started)
+
+            # Consume the already prepared RAM session only after prompt validation.
             prepared_images = self.cog._consume_r2v_prepared_session(
                 self.cache_token, interaction.user.id, self.model_key
             )
             if prepared_images is None:
                 await interaction.response.send_message(
-                    "❌ The prepared image session expired. Please select the images again.",
-                    ephemeral=True)
+                    "❌ The prepared image session expired. Please select the images again.", ephemeral=True)
                 return
-            if self.model_key == "minimax":
-                logger.info("[R2V] STAGE=discord_defer_begin model=%s", self.model_key)
-                await interaction.response.defer(ephemeral=True, thinking=True)
-                logger.info("[R2V] STAGE=discord_defer_done model=%s", self.model_key)
-                await self.cog._process_r2v_submission(
-                    interaction, self.model_key, final_prompt, aspect, duration,
-                    spec["default_resolution"], urls, audio or None, library_images=self.selected_images,
-                    prepared_images=prepared_images)
-            else:
-                await interaction.response.send_message(
-                    f"🎞️ **{spec['label']}** · Choose output resolution:", ephemeral=True,
-                    view=R2VResolutionView(
-                        cog=self.cog, model_key=self.model_key, prompt=final_prompt,
-                        aspect_value=aspect, duration=duration, image_urls=urls,
-                        audio_url=audio or None, owner_id=interaction.user.id,
-                        library_images=self.selected_images, prepared_images=prepared_images))
+
+            urls = [str(x["source_url"]) for x in self.selected_images]
+            audio = str(self.audio_url_input.value or "").strip() if self.audio_url_input else ""
+            logger.info("[R2V] STAGE=modal_validated model=%s prompt_chars=%d images=%d audio=%s elapsed=%.2fs",
+                        self.model_key, len(final_prompt), len(urls), bool(audio),
+                        asyncio.get_running_loop().time() - r2v_started)
+            await interaction.response.send_message(
+                f"🎞️ **{spec['label']}** · Configure your render settings:", ephemeral=True,
+                view=R2VResolutionView(
+                    cog=self.cog, model_key=self.model_key, prompt=final_prompt,
+                    image_urls=urls, audio_url=audio or None, owner_id=interaction.user.id,
+                    library_images=self.selected_images, prepared_images=prepared_images,
+                ))
+
     class R2VResolutionView(discord.ui.View):
-        def __init__(self, *, cog, model_key, prompt, aspect_value, duration,
+        def __init__(self, *, cog, model_key, prompt,
                      image_urls, audio_url, owner_id, library_images=None, prepared_images=None):
             super().__init__(timeout=300)
             self.cog, self.model_key, self.prompt = cog, model_key, prompt
-            self.aspect_value, self.duration = aspect_value, duration
+            spec = R2V_MODELS[model_key]
             self.image_urls, self.audio_url, self.owner_id = list(image_urls), audio_url, owner_id
             self.library_images = list(library_images or [])
             self.prepared_images = list(prepared_images or [])
-            spec = R2V_MODELS[model_key]
             self.resolution = spec["default_resolution"]
+            self.aspect_value = spec.get("default_aspect", "16:9")
+            self.duration = 5 if 5 in spec["durations"] else spec["durations"][0]
+
+            self.aspect_select = discord.ui.Select(
+                placeholder="Aspect ratio", min_values=1, max_values=1,
+                options=[discord.SelectOption(
+                    label=("Adaptive · Follow references" if a == "adaptive" else a),
+                    value=a, default=a == self.aspect_value) for a in spec["aspects"]])
+            self.aspect_select.callback = self._select_aspect
+            self.add_item(self.aspect_select)
+
+            self.duration_select = discord.ui.Select(
+                placeholder="Clip duration", min_values=1, max_values=1,
+                options=[discord.SelectOption(label=f"{d} seconds", value=str(d),
+                    default=d == self.duration) for d in spec["durations"]])
+            self.duration_select.callback = self._select_duration
+            self.add_item(self.duration_select)
+
             self.resolution_select = discord.ui.Select(
                 placeholder="Output resolution", min_values=1, max_values=1,
                 options=[discord.SelectOption(label=str(v), value=str(v), default=v == self.resolution)
@@ -318,7 +308,22 @@ if hasattr(discord.ui, "Label"):
         async def _select_resolution(self, interaction):
             self.resolution = self.resolution_select.values[0]
             await interaction.response.edit_message(
-                content=f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · Resolution: **{self.resolution}**\nPress **Start rendering**.", view=self)
+                content=self._settings_summary(), view=self)
+        async def _select_aspect(self, interaction):
+            self.aspect_value = self.aspect_select.values[0]
+            await interaction.response.edit_message(
+                content=self._settings_summary(), view=self)
+
+        async def _select_duration(self, interaction):
+            self.duration = int(self.duration_select.values[0])
+            await interaction.response.edit_message(
+                content=self._settings_summary(), view=self)
+
+        def _settings_summary(self):
+            return (f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · "
+                    f"Aspect: **{self.aspect_value}** · Duration: **{self.duration}s** · "
+                    f"Resolution: **{self.resolution}**\nPress **Start rendering**.")
+
         @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success)
         async def start_rendering(self, interaction, button):
             logger.info("[R2V] STAGE=resolution_start_click user=%s model=%s resolution=%s images=%d",
@@ -394,10 +399,26 @@ class R2VPreparedPreviewView(discord.ui.View):
                 "❌ The prepared image session expired. Run `/r2v` again.", ephemeral=True)
             self.stop()
             return
-        await interaction.response.send_modal(
-            R2VModal(self.cog, self.model_key, self.selected_images, self.cache_token)
-        )
-        self.stop()
+        try:
+            modal = R2VModal(self.cog, self.model_key, self.selected_images, self.cache_token)
+            await interaction.response.send_modal(modal)
+            logger.info("[R2V] STAGE=prompt_modal_opened user=%s model=%s images=%d",
+                        interaction.user.id, self.model_key, len(self.selected_images))
+            self.stop()
+        except Exception:
+            logger.exception("[R2V] STAGE=prompt_modal_open_failed user=%s model=%s",
+                             interaction.user.id, self.model_key)
+            # send_modal may already have acknowledged the interaction. Only
+            # attempt a follow-up in that case; otherwise acknowledge it now.
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(
+                        "❌ Discord could not open the prompt form. Please try again.", ephemeral=True)
+                else:
+                    await interaction.response.send_message(
+                        "❌ Discord could not open the prompt form. Please try again.", ephemeral=True)
+            except Exception:
+                logger.exception("[R2V] STAGE=prompt_modal_open_error_report_failed")
 
 
 class R2VImageSelectionView(discord.ui.View):
