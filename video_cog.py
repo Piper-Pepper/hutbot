@@ -546,29 +546,37 @@ class R2VLibraryImageModal(discord.ui.Modal):
             return
 
         try:
-            # Validate the new URL before changing the library entry.
-            # The downloaded bytes are deliberately not persisted.
-            await self.cog._download_r2v_url(url, role="image")
-
             if self.image:
+                # Editing a library entry must save the URL even when the host
+                # temporarily rate-limits downloads (for example Imgur HTTP 429).
+                # Validate its basic shape here; the actual media download and
+                # content validation happen when the image is used for an R2V job.
+                parsed_url = urlparse(url)
+                if (parsed_url.scheme not in {"http", "https"}
+                        or not parsed_url.hostname
+                        or parsed_url.username or parsed_url.password):
+                    raise ValueError("Enter a valid public http:// or https:// image URL.")
+
                 image_id = int(self.image["image_id"])
                 updated = await self.cog.r2v_projects.update_library_image(
-                    interaction.guild.id, interaction.user.id, image_id, name, url)
+                    guild_id=interaction.guild.id,
+                    user_id=interaction.user.id,
+                    image_id=image_id,
+                    name=name,
+                    source_url=url,
+                )
 
-                # Do not report success merely because the update call returned.
-                # Confirm that the row still exists and that the new values were
-                # actually written to the database.
+                # Read the exact row back from the same store after the write.
+                # This catches a wrong owner/id and confirms the new URL, not
+                # merely that the modal submission completed.
                 if not updated:
                     raise RuntimeError(
                         f"Library entry {image_id} was not updated (entry not found or not owned).")
 
+                saved_image = await self.cog.r2v_projects.get_library_image(
+                    interaction.guild.id, interaction.user.id, image_id)
                 current_images = await self.cog.r2v_projects.list_library_images(
                     interaction.guild.id, interaction.user.id)
-                saved_image = next(
-                    (item for item in current_images
-                     if int(item.get("image_id", -1)) == image_id),
-                    None,
-                )
                 if saved_image is None:
                     raise RuntimeError(
                         f"Library entry {image_id} could not be reloaded after saving.")
@@ -607,6 +615,10 @@ class R2VLibraryImageModal(discord.ui.Modal):
                                 image_id,
                             )
             else:
+                # New entries are still downloaded once to verify that the URL
+                # actually returns usable image media. Existing entries can be
+                # edited without making persistence depend on the remote host.
+                await self.cog._download_r2v_url(url, role="image")
                 await self.cog.r2v_projects.add_library_image(
                     interaction.guild.id, interaction.user.id, name, url)
 
@@ -634,11 +646,12 @@ class R2VLibraryImageModal(discord.ui.Modal):
             return
 
         logger.info(
-            "[R2V] STAGE=library_image_save_verified guild=%s user=%s image_id=%s host=%s",
+            "[R2V] STAGE=library_image_save_verified guild=%s user=%s image_id=%s host=%s db=%s",
             interaction.guild.id,
             interaction.user.id,
             self.image.get("image_id") if self.image else "new",
             urlparse(url).hostname or "unknown",
+            getattr(self.cog.r2v_projects, "db_path", "unknown"),
         )
         await interaction.response.send_message(
             f"✅ Saved and verified **{discord.utils.escape_markdown(name)}** "
