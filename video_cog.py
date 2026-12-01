@@ -545,15 +545,19 @@ class R2VLibraryImageModal(discord.ui.Modal):
         self.add_item(self.url_input)
 
     async def on_submit(self, interaction):
+        # Acknowledge the modal submission immediately. Image downloads can
+        # take longer than Discord's 3-second initial response deadline.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
         if not interaction.guild:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Use this inside the server.", ephemeral=True)
             return
 
         name = str(self.name_input.value).strip()
         url = str(self.url_input.value).strip()
         if not name or not url:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Image name and direct image URL are required.", ephemeral=True)
             return
 
@@ -630,7 +634,7 @@ class R2VLibraryImageModal(discord.ui.Modal):
                 interaction.user.id,
                 self.image.get("image_id") if self.image else "new",
             )
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"Could not save image: {sanitize_error_text(str(exc), 300)}",
                 ephemeral=True)
             return
@@ -643,7 +647,7 @@ class R2VLibraryImageModal(discord.ui.Modal):
             urlparse(url).hostname or "unknown",
             getattr(self.cog.r2v_projects, "db_path", "unknown"),
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Saved and verified **{discord.utils.escape_markdown(name)}** "
             "in your R2V library. Reopen `/r2v_image_library` to see the updated preview.",
             ephemeral=True)
