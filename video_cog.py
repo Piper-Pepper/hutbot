@@ -40,7 +40,6 @@ from venice_shared import (
     VENICE_VIDEO_R2V_MODEL_SEEDANCE,
     VENICE_VIDEO_R2V_MODEL_WAN3,
     T2VStarterView,
-    add_rating_reactions,
     build_generation_success_text,
     build_progress_embed,
     build_t2v_starter_text,
@@ -115,12 +114,13 @@ R2V_MODEL_CHOICES = [
 ]
 # Per-model reference image limits. Audio is a separate optional upload
 # and is limited to exactly one file by its FileUpload component and validation.
+# Maximum reference images selectable per R2V render.
+# Discord's multi-select supports up to 25 values per component.
 R2V_IMAGE_LIMITS = {
-    "minimax": 9,
-    "seedance": 9,
-    "wan3": 9,
+    "minimax": 20,
+    "seedance": 20,
+    "wan3": 20,
 }
-R2V_MAX_TOTAL_UPLOAD_BYTES = 24 * 1024 * 1024
 
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
 
@@ -517,9 +517,12 @@ class R2VPreparedPreviewView(discord.ui.View):
 
 
 class R2VLibraryImageModal(discord.ui.Modal):
-    def __init__(self, *, cog, image=None):
+    def __init__(self, *, cog, image=None, manage_view=None, manage_message=None):
         super().__init__(title="Edit R2V image" if image else "Add R2V image", timeout=300)
-        self.cog, self.image = cog, image
+        self.cog = cog
+        self.image = image
+        self.manage_view = manage_view
+        self.manage_message = manage_message
         self.name_input = discord.ui.TextInput(
             label="Image name", required=True, max_length=80,
             default=str(image["name"]) if image else None, placeholder="e.g. Piper portrait")
@@ -577,8 +580,32 @@ class R2VLibraryImageModal(discord.ui.Modal):
                         "The database did not return the new image name and URL after saving. "
                         "The existing entry was not confirmed as updated.")
 
-                # Keep the parent management view's in-memory item in sync too.
+                # Keep the parent management view's data and Discord message in sync.
                 self.image.update(saved_image)
+                if self.manage_view is not None:
+                    self.manage_view.images = current_images
+                    self.manage_view.selected_id = image_id
+                    self.manage_view._build()
+                    if self.manage_message is not None:
+                        updated_embed = discord.Embed(
+                            title=str(saved_image.get("name") or "R2V image"),
+                            description=f"Library entry `{image_id}`",
+                        )
+                        updated_embed.set_image(url=str(saved_image.get("source_url") or ""))
+                        try:
+                            await self.manage_message.edit(
+                                content=(
+                                    f"**Your R2V image library** · {len(current_images)} image(s)\n"
+                                    "Choose an entry to preview, edit or delete."
+                                ),
+                                embed=updated_embed,
+                                view=self.manage_view,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[R2V] STAGE=library_manage_view_refresh_failed image_id=%s",
+                                image_id,
+                            )
             else:
                 await self.cog.r2v_projects.add_library_image(
                     interaction.guild.id, interaction.user.id, name, url)
@@ -711,7 +738,10 @@ class R2VImageSelectionView(discord.ui.View):
 class R2VLibraryManageView(discord.ui.View):
     def __init__(self, *, cog, owner_id, guild_id, images, page=0):
         super().__init__(timeout=300)
-        self.cog,self.owner_id,self.guild_id,self.images=cog,owner_id,guild_id,images
+        self.cog = cog
+        self.owner_id = owner_id
+        self.guild_id = guild_id
+        self.images = images
         self.page=max(0,min(page,max(0,(len(images)-1)//25)))
         self.selected_id=None
         self._build()
@@ -743,10 +773,23 @@ class R2VLibraryManageView(discord.ui.View):
         embed=discord.Embed(title=item["name"],description=f"Library entry `{self.selected_id}`")
         embed.set_image(url=item["source_url"])
         await interaction.response.edit_message(embed=embed,view=self)
-    async def _edit(self,interaction):
-        item=next((x for x in self.images if int(x["image_id"])==self.selected_id),None)
-        if item: await interaction.response.send_modal(R2VLibraryImageModal(cog=self.cog,image=item))
-        else: await interaction.response.send_message("Image not found.",ephemeral=True)
+    async def _edit(self, interaction):
+        item = next(
+            (entry for entry in self.images if int(entry["image_id"]) == self.selected_id),
+            None,
+        )
+        if item is None:
+            await interaction.response.send_message("Image not found.", ephemeral=True)
+            return
+
+        await interaction.response.send_modal(
+            R2VLibraryImageModal(
+                cog=self.cog,
+                image=item,
+                manage_view=self,
+                manage_message=interaction.message,
+            )
+        )
     async def _delete(self,interaction):
         ok=await self.cog.r2v_projects.delete_library_image(self.guild_id,self.owner_id,self.selected_id)
         self.images=await self.cog.r2v_projects.list_library_images(self.guild_id,self.owner_id)
@@ -1576,7 +1619,6 @@ class VeniceVideoCog(commands.Cog):
 
                 if video_post is None:
                     raise RuntimeError("Video split produced no upload parts.")
-                await add_rating_reactions(video_post)
 
             else:
                 logger.info(
@@ -1599,7 +1641,6 @@ class VeniceVideoCog(commands.Cog):
                     "[VID %s] STAGE=discord_upload_done message_id=%s",
                     request_id, video_post.id,
                 )
-                await add_rating_reactions(video_post)
 
             quota_success = True
             info = await self.get_remaining_info(interaction.guild.id, interaction.user)

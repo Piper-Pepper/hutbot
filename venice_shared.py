@@ -822,7 +822,12 @@ class R2VProjectStore:
                                      ("sha256", "TEXT"), ("size_bytes", "INTEGER")):
                 if column not in library_columns:
                     db.execute(f"ALTER TABLE r2v_image_library ADD COLUMN {column} {sql_type}")
-        logger.info("R2V project store ready: %s", self.base_dir)
+        logger.info(
+            "R2V project store ready | directory=%s | database=%s | assets=%s",
+            self.base_dir,
+            self.db_path,
+            self.assets_dir,
+        )
 
     async def initialize(self) -> None:
         async with self.lock:
