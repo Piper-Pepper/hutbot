@@ -282,7 +282,21 @@ class R2VResolutionView(discord.ui.View):
             return False
         return True
 
+    def _sync_select_defaults(self):
+        """Keep Discord's visible selected options in sync with the stored values."""
+        for option in self.aspect_select.options:
+            option.default = option.value == self.aspect_value
+
+        for option in self.duration_select.options:
+            option.default = int(option.value) == self.duration
+
+        for option in self.resolution_select.options:
+            option.default = option.value == str(self.resolution)
+
     async def _refresh(self, interaction):
+        # Discord does not reliably preserve Select defaults when a View is
+        # edited. Rebuild the default flags from our authoritative state first.
+        self._sync_select_defaults()
         await interaction.response.edit_message(
             content=(f"🎞️ **{R2V_MODELS[self.model_key]['label']}** · "
                      f"**{self.aspect_value}** · **{self.duration}s** · "
