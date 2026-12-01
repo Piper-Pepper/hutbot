@@ -607,23 +607,24 @@ class R2VLibraryImageModal(discord.ui.Modal):
                 # rebuilding its View would also invalidate the old component IDs.
                 self.image.update(saved_image)
             else:
-                # New entries are downloaded once for validation. Keep those
-                # bytes in the existing local library cache so future R2V jobs
-                # do not have to request the same image from the remote host.
-                binary, mime = await self.cog._download_r2v_url(url, role="image")
+                # Adding an image to the personal library stores only its name
+                # and direct URL. Do not fetch the remote image here: R2V passes
+                # public reference URLs directly to Venice when a render starts.
+                parsed_url = urlparse(url)
+                if (parsed_url.scheme not in {"http", "https"}
+                        or not parsed_url.hostname
+                        or parsed_url.username or parsed_url.password):
+                    raise ValueError("Enter a valid public http:// or https:// image URL.")
+
                 new_image_id = await self.cog.r2v_projects.add_library_image(
                     interaction.guild.id, interaction.user.id, name, url)
-                await self.cog.r2v_projects.cache_library_image(
-                    interaction.guild.id, interaction.user.id, new_image_id, binary, mime)
 
                 # Verify the new entry exists before reporting success.
-                current_images = await self.cog.r2v_projects.list_library_images(
-                    interaction.guild.id, interaction.user.id)
-                if not any(
-                    str(item.get("name") or "") == name
-                    and str(item.get("source_url") or "") == url
-                    for item in current_images
-                ):
+                saved_image = await self.cog.r2v_projects.get_library_image(
+                    interaction.guild.id, interaction.user.id, new_image_id)
+                if (saved_image is None
+                        or str(saved_image.get("name") or "") != name
+                        or str(saved_image.get("source_url") or "") != url):
                     raise RuntimeError(
                         "The new image was not found in the library after saving.")
 
