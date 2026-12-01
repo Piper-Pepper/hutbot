@@ -1018,19 +1018,41 @@ class R2VProjectStore:
             return await asyncio.to_thread(self._get_library_image_sync, guild_id, user_id, image_id)
 
     def _update_library_image_sync(self, guild_id: int, user_id: int, image_id: int, name: str, source_url: str) -> bool:
+        """Replace the stored name and URL, then verify the committed row."""
+        clean_name = str(name).strip()
+        clean_url = str(source_url).strip()
+        cached_path = None
         with self._database() as db:
-            row = db.execute(
-                "SELECT cached_path FROM r2v_image_library WHERE guild_id=? AND user_id=? AND image_id=?",
+            existing = db.execute(
+                "SELECT cached_path FROM r2v_image_library "
+                "WHERE guild_id=? AND user_id=? AND image_id=?",
                 (int(guild_id), int(user_id), int(image_id)),
             ).fetchone()
-            cur = db.execute(
-                "UPDATE r2v_image_library SET name=?, source_url=?, cached_path=NULL, mime_type=NULL, sha256=NULL, size_bytes=NULL, updated_at=? WHERE guild_id=? AND user_id=? AND image_id=?",
-                (str(name).strip(), str(source_url).strip(), time.time(), int(guild_id), int(user_id), int(image_id)),
+            if existing is None:
+                return False
+            cached_path = existing["cached_path"]
+            db.execute(
+                """UPDATE r2v_image_library
+                   SET name=?, source_url=?, cached_path=NULL, mime_type=NULL,
+                       sha256=NULL, size_bytes=NULL, updated_at=?
+                   WHERE guild_id=? AND user_id=? AND image_id=?""",
+                (clean_name, clean_url, time.time(),
+                 int(guild_id), int(user_id), int(image_id)),
             )
-        if cur.rowcount == 1 and row and row["cached_path"]:
+            saved = db.execute(
+                "SELECT name, source_url FROM r2v_image_library "
+                "WHERE guild_id=? AND user_id=? AND image_id=?",
+                (int(guild_id), int(user_id), int(image_id)),
+            ).fetchone()
+            if saved is None or saved["name"] != clean_name or saved["source_url"] != clean_url:
+                raise RuntimeError(
+                    f"R2V library URL update verification failed for image {image_id}."
+                )
+        # The database transaction has committed before the old cached file is removed.
+        if cached_path:
             with contextlib.suppress(OSError):
-                Path(row["cached_path"]).unlink()
-        return cur.rowcount == 1
+                Path(cached_path).unlink()
+        return True
 
     async def update_library_image(self, guild_id: int, user_id: int, image_id: int, name: str, source_url: str) -> bool:
         await self.initialize()
