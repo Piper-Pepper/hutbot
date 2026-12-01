@@ -700,9 +700,12 @@ class R2VImageSelectionView(discord.ui.View):
         for index, item in enumerate(prepared, 1):
             source = selected[index - 1]
             source_url = str(source.get("source_url") or "").strip()
+            width = item.get("width") or source.get("width")
+            height = item.get("height") or source.get("height")
+            dimensions = (f"{width} × {height}" if width and height else "Public image URL")
             embed = discord.Embed(
                 title=f"Image {index}: {discord.utils.escape_markdown(str(source.get('name') or 'Reference'))}",
-                description=f"{item['width']} × {item['height']} · Ready",
+                description=f"{dimensions} · Ready",
                 color=discord.Color.green())
             if source_url:
                 embed.set_thumbnail(url=source_url)
@@ -2090,6 +2093,10 @@ class VeniceVideoCog(commands.Cog):
                 "label": str(item.get("name") or f"Image {index}"),
                 "image_id": item.get("image_id"),
                 "source_url": url,
+                # Preserve optional library metadata for the preview UI. The
+                # direct-URL path deliberately does not fetch image bytes.
+                "width": item.get("width"),
+                "height": item.get("height"),
             })
             logger.info(
                 "[R2V] STAGE=reference_url_ready index=%d host=%s image_id=%s",
