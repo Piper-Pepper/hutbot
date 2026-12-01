@@ -517,12 +517,10 @@ class R2VPreparedPreviewView(discord.ui.View):
 
 
 class R2VLibraryImageModal(discord.ui.Modal):
-    def __init__(self, *, cog, image=None, manage_view=None, manage_message=None):
+    def __init__(self, *, cog, image=None):
         super().__init__(title="Edit R2V image" if image else "Add R2V image", timeout=300)
         self.cog = cog
         self.image = image
-        self.manage_view = manage_view
-        self.manage_message = manage_message
         self.name_input = discord.ui.TextInput(
             label="Image name", required=True, max_length=80,
             default=str(image["name"]) if image else None, placeholder="e.g. Piper portrait")
@@ -575,8 +573,6 @@ class R2VLibraryImageModal(discord.ui.Modal):
 
                 saved_image = await self.cog.r2v_projects.get_library_image(
                     interaction.guild.id, interaction.user.id, image_id)
-                current_images = await self.cog.r2v_projects.list_library_images(
-                    interaction.guild.id, interaction.user.id)
                 if saved_image is None:
                     raise RuntimeError(
                         f"Library entry {image_id} could not be reloaded after saving.")
@@ -588,32 +584,10 @@ class R2VLibraryImageModal(discord.ui.Modal):
                         "The database did not return the new image name and URL after saving. "
                         "The existing entry was not confirmed as updated.")
 
-                # Keep the parent management view's data and Discord message in sync.
+                # Keep the modal's local record current. The management message
+                # is ephemeral and cannot reliably be edited through Message.edit;
+                # rebuilding its View would also invalidate the old component IDs.
                 self.image.update(saved_image)
-                if self.manage_view is not None:
-                    self.manage_view.images = current_images
-                    self.manage_view.selected_id = image_id
-                    self.manage_view._build()
-                    if self.manage_message is not None:
-                        updated_embed = discord.Embed(
-                            title=str(saved_image.get("name") or "R2V image"),
-                            description=f"Library entry `{image_id}`",
-                        )
-                        updated_embed.set_image(url=str(saved_image.get("source_url") or ""))
-                        try:
-                            await self.manage_message.edit(
-                                content=(
-                                    f"**Your R2V image library** · {len(current_images)} image(s)\n"
-                                    "Choose an entry to preview, edit or delete."
-                                ),
-                                embed=updated_embed,
-                                view=self.manage_view,
-                            )
-                        except Exception:
-                            logger.exception(
-                                "[R2V] STAGE=library_manage_view_refresh_failed image_id=%s",
-                                image_id,
-                            )
             else:
                 # New entries are still downloaded once to verify that the URL
                 # actually returns usable image media. Existing entries can be
@@ -655,7 +629,7 @@ class R2VLibraryImageModal(discord.ui.Modal):
         )
         await interaction.response.send_message(
             f"✅ Saved and verified **{discord.utils.escape_markdown(name)}** "
-            "in your R2V library.",
+            "in your R2V library. Reopen `/r2v_image_library` to see the updated preview.",
             ephemeral=True)
 
 
@@ -796,12 +770,7 @@ class R2VLibraryManageView(discord.ui.View):
             return
 
         await interaction.response.send_modal(
-            R2VLibraryImageModal(
-                cog=self.cog,
-                image=item,
-                manage_view=self,
-                manage_message=interaction.message,
-            )
+            R2VLibraryImageModal(cog=self.cog, image=item)
         )
     async def _delete(self,interaction):
         ok=await self.cog.r2v_projects.delete_library_image(self.guild_id,self.owner_id,self.selected_id)
