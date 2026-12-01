@@ -528,27 +528,95 @@ class R2VLibraryImageModal(discord.ui.Modal):
             default=str(image["source_url"]) if image else None, placeholder="https://…/image.jpg")
         self.add_item(self.name_input)
         self.add_item(self.url_input)
+
     async def on_submit(self, interaction):
         if not interaction.guild:
-            await interaction.response.send_message("Use this inside the server.", ephemeral=True)
+            await interaction.response.send_message(
+                "Use this inside the server.", ephemeral=True)
             return
-        name, url = str(self.name_input.value).strip(), str(self.url_input.value).strip()
+
+        name = str(self.name_input.value).strip()
+        url = str(self.url_input.value).strip()
+        if not name or not url:
+            await interaction.response.send_message(
+                "Image name and direct image URL are required.", ephemeral=True)
+            return
+
         try:
-            # Validate that the URL currently serves a usable image, but do not
-            # persist the downloaded bytes. The URL remains the library's source of truth.
+            # Validate the new URL before changing the library entry.
+            # The downloaded bytes are deliberately not persisted.
             await self.cog._download_r2v_url(url, role="image")
+
             if self.image:
-                await self.cog.r2v_projects.update_library_image(
-                    interaction.guild.id, interaction.user.id, int(self.image["image_id"]), name, url)
+                image_id = int(self.image["image_id"])
+                updated = await self.cog.r2v_projects.update_library_image(
+                    interaction.guild.id, interaction.user.id, image_id, name, url)
+
+                # Do not report success merely because the update call returned.
+                # Confirm that the row still exists and that the new values were
+                # actually written to the database.
+                if not updated:
+                    raise RuntimeError(
+                        f"Library entry {image_id} was not updated (entry not found or not owned).")
+
+                current_images = await self.cog.r2v_projects.list_library_images(
+                    interaction.guild.id, interaction.user.id)
+                saved_image = next(
+                    (item for item in current_images
+                     if int(item.get("image_id", -1)) == image_id),
+                    None,
+                )
+                if saved_image is None:
+                    raise RuntimeError(
+                        f"Library entry {image_id} could not be reloaded after saving.")
+
+                saved_name = str(saved_image.get("name") or "")
+                saved_url = str(saved_image.get("source_url") or "")
+                if saved_name != name or saved_url != url:
+                    raise RuntimeError(
+                        "The database did not return the new image name and URL after saving. "
+                        "The existing entry was not confirmed as updated.")
+
+                # Keep the parent management view's in-memory item in sync too.
+                self.image.update(saved_image)
             else:
                 await self.cog.r2v_projects.add_library_image(
                     interaction.guild.id, interaction.user.id, name, url)
+
+                # Verify the new entry exists before reporting success.
+                current_images = await self.cog.r2v_projects.list_library_images(
+                    interaction.guild.id, interaction.user.id)
+                if not any(
+                    str(item.get("name") or "") == name
+                    and str(item.get("source_url") or "") == url
+                    for item in current_images
+                ):
+                    raise RuntimeError(
+                        "The new image was not found in the library after saving.")
+
         except Exception as exc:
+            logger.exception(
+                "[R2V] STAGE=library_image_save_failed guild=%s user=%s image_id=%s",
+                interaction.guild.id,
+                interaction.user.id,
+                self.image.get("image_id") if self.image else "new",
+            )
             await interaction.response.send_message(
-                f"Could not save image: {sanitize_error_text(str(exc), 300)}", ephemeral=True)
+                f"Could not save image: {sanitize_error_text(str(exc), 300)}",
+                ephemeral=True)
             return
+
+        logger.info(
+            "[R2V] STAGE=library_image_save_verified guild=%s user=%s image_id=%s host=%s",
+            interaction.guild.id,
+            interaction.user.id,
+            self.image.get("image_id") if self.image else "new",
+            urlparse(url).hostname or "unknown",
+        )
         await interaction.response.send_message(
-            f"Saved **{discord.utils.escape_markdown(name)}** in your R2V library.", ephemeral=True)
+            f"✅ Saved and verified **{discord.utils.escape_markdown(name)}** "
+            "in your R2V library.",
+            ephemeral=True)
 
 
 class R2VImageSelectionView(discord.ui.View):
