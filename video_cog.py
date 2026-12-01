@@ -2072,81 +2072,39 @@ class VeniceVideoCog(commands.Cog):
             self._r2v_prepared_sessions.pop(oldest, None)
 
     async def _prepare_r2v_image_session(self, selected_images, model_key, owner_id, guild_id):
-        """Download, validate and normalize references before opening the prompt modal."""
+        """Prepare URL references without downloading them through the bot.
+
+        Venice R2V accepts public image URLs directly in reference_image_urls.
+        Passing those URLs through lets the provider fetch the references and
+        avoids Imgur rate-limiting the Railway bot during preflight.
+        """
         self._prune_r2v_prepared_sessions()
-        model_id = R2V_MODELS[model_key]["id"]
         prepared = []
-        total_bytes = 0
         for index, item in enumerate(selected_images, 1):
             url = str(item.get("source_url") or "").strip()
-            if not url:
-                raise ValueError(f"Image {index} has no source URL.")
-            image_id = safe_int(item.get("image_id"), 0)
-            cached_media = None
-            if image_id > 0:
-                cached_media = await self.r2v_projects.read_library_image_cache(
-                    guild_id, owner_id, image_id
-                )
-            if cached_media:
-                binary, mime = cached_media
-                logger.info(
-                    "[R2V] STAGE=library_cache_hit image_id=%s bytes=%d",
-                    image_id, len(binary),
-                )
-            else:
-                if index > 1 and (urlparse(url).hostname or "").lower() == "i.imgur.com":
-                    await asyncio.sleep(2.0)
-                binary, mime = await self._download_r2v_url(url, role="image")
-                if image_id > 0:
-                    with contextlib.suppress(Exception):
-                        await self.r2v_projects.cache_library_image(
-                            guild_id, owner_id, image_id, binary, mime
-                        )
-            image_error = check_source_image_for_model(model_id, binary)
-            if image_error:
-                raise ValueError(f"Image {index}: {image_error}")
-            original_mime = mime or self._minimax_image_mime(binary) or "unknown"
-            try:
-                normalized = self._normalize_reference_image(binary)
-            except ValueError as normalize_exc:
-                fallback_url = self._discord_png_fallback_url(url) if original_mime == "image/webp" else None
-                if not fallback_url:
-                    raise ValueError(f"Image {index} could not be decoded: {normalize_exc}") from normalize_exc
-                logger.warning("[R2V] STAGE=pre_form_webp_png_fallback index=%d reason=%s",
-                               index, str(normalize_exc)[:180])
-                fallback_binary, _ = await self._download_r2v_url(fallback_url, role="image")
-                fallback_error = check_source_image_for_model(model_id, fallback_binary)
-                if fallback_error:
-                    raise ValueError(f"Image {index}: {fallback_error}")
-                normalized = self._normalize_reference_image(fallback_binary)
-            # Read dimensions from the normalized JPEG for the preview metadata.
-            if PILImage is not None:
-                with PILImage.open(io.BytesIO(normalized)) as img:
-                    width, height = img.size
-            else:
-                width, height = 0, 0
-            total_bytes += len(normalized)
-            if total_bytes > 60 * 1024 * 1024:
-                raise ValueError("The selected references exceed the 60 MB temporary memory limit.")
+            parsed = urlparse(url)
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username or parsed.password):
+                raise ValueError(f"Image {index} does not have a valid public HTTP(S) URL.")
             prepared.append({
-                "bytes": normalized,
-                "mime": "image/jpeg",
-                "width": width,
-                "height": height,
                 "label": str(item.get("name") or f"Image {index}"),
                 "image_id": item.get("image_id"),
                 "source_url": url,
             })
-            logger.info("[R2V] STAGE=pre_form_image_ready index=%d source_mime=%s source_bytes=%d payload_bytes=%d",
-                        index, original_mime, len(binary), len(normalized))
+            logger.info(
+                "[R2V] STAGE=reference_url_ready index=%d host=%s image_id=%s",
+                index, parsed.hostname, item.get("image_id", "-")
+            )
         token = uuid.uuid4().hex
         self._r2v_prepared_sessions[token] = {
             "owner_id": int(owner_id), "model_key": model_key,
             "created_at": asyncio.get_running_loop().time(), "images": prepared,
         }
         self._prune_r2v_prepared_sessions()
-        logger.info("[R2V] STAGE=pre_form_prepare_done user=%s model=%s images=%d bytes=%d token=%s",
-                    owner_id, model_key, len(prepared), total_bytes, token[:8])
+        logger.info(
+            "[R2V] STAGE=pre_form_prepare_done user=%s model=%s images=%d mode=direct_urls token=%s",
+            owner_id, model_key, len(prepared), token[:8]
+        )
         return token, prepared
 
     def _peek_r2v_prepared_session(self, token, owner_id, model_key):
@@ -2203,28 +2161,27 @@ class VeniceVideoCog(commands.Cog):
             await send_ephemeral(interaction, "❌ Could not determine the result channel.")
             return
 
-        image_data_urls = []
+        image_reference_urls = []
         audio_data_url = None
         try:
             library_images = list(library_images or [])
             prepared_images = list(prepared_images or [])
             if len(prepared_images) != len(image_urls):
-                raise ValueError("Prepared reference images are missing or no longer match the selection. Please run `/r2v` again.")
-            logger.info("[R2V %s] STAGE=prepared_cache_reuse images=%d", trace_id, len(prepared_images))
-            for index, item in enumerate(prepared_images, 1):
-                binary = item.get("bytes")
-                if not isinstance(binary, (bytes, bytearray)) or not binary:
-                    raise ValueError(f"Prepared image {index} is empty or invalid.")
-                image_data_urls.append(bytes_to_data_url(bytes(binary)))
-                logger.info("[R2V %s] STAGE=image_cache_ready index=%d label=%s payload_mime=%s payload_bytes=%d",
-                            trace_id, index, str(item.get("label") or f"Image {index}"),
-                            item.get("mime", "image/jpeg"), len(binary))
+                raise ValueError("Prepared reference URLs are missing or no longer match the selection. Please run `/r2v` again.")
+            # Keep the original public URLs. Venice fetches these directly;
+            # the bot must not download Imgur references itself.
+            image_reference_urls = [str(url).strip() for url in image_urls]
+            if not all(urlparse(url).scheme in {"http", "https"} and urlparse(url).hostname
+                       and not urlparse(url).username and not urlparse(url).password
+                       for url in image_reference_urls):
+                raise ValueError("One or more reference image URLs are invalid.")
+            logger.info("[R2V %s] STAGE=direct_reference_urls_ready images=%d", trace_id, len(image_reference_urls))
             if audio_url:
                 binary, mime = await self._download_r2v_url(audio_url, role="audio")
                 audio_data_url = self._minimax_audio_data_url(binary, mime)
                 logger.info("[R2V %s] STAGE=audio_ready bytes=%d mime=%s", trace_id, len(binary), mime)
-            logger.info("[R2V %s] STAGE=media_prepare_done images=%d audio=%s elapsed=%.2fs",
-                        trace_id, len(image_data_urls), bool(audio_data_url), asyncio.get_running_loop().time() - started)
+            logger.info("[R2V %s] STAGE=media_prepare_done images=%d mode=direct_urls audio=%s elapsed=%.2fs",
+                        trace_id, len(image_reference_urls), bool(audio_data_url), asyncio.get_running_loop().time() - started)
         except Exception as exc:
             logger.exception("[R2V %s] STAGE=media_prepare_failed", trace_id)
             await send_ephemeral(interaction, f"❌ Could not load reference media: {sanitize_error_text(str(exc), 400)}")
@@ -2255,9 +2212,9 @@ class VeniceVideoCog(commands.Cog):
             await send_ephemeral(interaction, "❌ Could not save this R2V project. The render was not started.")
             return
 
-        reference_payload: dict[str, Any] = {"reference_image_urls": image_data_urls}
-        logger.info("[R2V %s] STAGE=render_call_begin model=%s image_count=%d image_payload_chars=%d audio=%s",
-                    trace_id, model_id, len(image_data_urls), sum(len(x) for x in image_data_urls), bool(audio_data_url))
+        reference_payload: dict[str, Any] = {"reference_image_urls": image_reference_urls}
+        logger.info("[R2V %s] STAGE=render_call_begin model=%s image_count=%d mode=direct_urls audio=%s",
+                    trace_id, model_id, len(image_reference_urls), bool(audio_data_url))
         if audio_data_url:
             reference_payload["reference_audio_urls"] = [audio_data_url]
         try:
