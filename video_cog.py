@@ -1977,29 +1977,47 @@ class VeniceVideoCog(commands.Cog):
             raise ValueError("The media URL host could not be resolved.") from exc
         await self._ensure_session()
         limit = 15 * 1024 * 1024 if role == "audio" else 12 * 1024 * 1024
-        async with self.session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=45)) as response:
-            if response.status != 200:
-                raise ValueError(f"URL returned HTTP {response.status}.")
-            mime = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            length = safe_int(response.headers.get("Content-Length"), 0)
-            if length and length > limit:
-                raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
-            # Stream the ENTIRE response. StreamReader.read(n) may return only
-            # the currently available chunk, not the complete HTTP body. That
-            # previously produced truncated JPEGs which then failed Pillow's
-            # strict decoder even though the source URL itself was valid.
-            chunks = bytearray()
-            async for chunk in response.content.iter_chunked(64 * 1024):
-                chunks.extend(chunk)
-                if len(chunks) > limit:
-                    raise ValueError(
-                        f"Media exceeds the {limit // (1024*1024)} MB limit."
+        mime = ""
+        data = b""
+        # Imgur occasionally rate-limits a burst of otherwise valid image
+        # requests. Retry only HTTP 429, honouring Retry-After when supplied.
+        # The selected references are still fetched one at a time.
+        for attempt in range(1, 6):
+            async with self.session.get(
+                url, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=45)
+            ) as response:
+                if response.status == 429:
+                    body = await response.text(errors="ignore")
+                    if attempt >= 5:
+                        raise ValueError("Imgur is still rate-limiting image downloads (HTTP 429) after 5 attempts. Please retry shortly.")
+                    wait_seconds = _parse_retry_after_seconds(response.headers, body)
+                    logger.warning(
+                        "[R2V] STAGE=media_download_rate_limited role=%s host=%s attempt=%d/5 wait=%ds",
+                        role, host, attempt, wait_seconds,
                     )
-            data = bytes(chunks)
-            if length and not response.headers.get("Content-Encoding") and len(data) != length:
-                raise ValueError(
-                    f"Incomplete media download: received {len(data):,} of {length:,} bytes."
-                )
+                elif response.status != 200:
+                    raise ValueError(f"URL returned HTTP {response.status}.")
+                else:
+                    mime = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    length = safe_int(response.headers.get("Content-Length"), 0)
+                    if length and length > limit:
+                        raise ValueError(f"Media exceeds the {limit // (1024*1024)} MB limit.")
+                    # Stream the complete response, not a possibly partial read.
+                    chunks = bytearray()
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        chunks.extend(chunk)
+                        if len(chunks) > limit:
+                            raise ValueError(
+                                f"Media exceeds the {limit // (1024*1024)} MB limit."
+                            )
+                    data = bytes(chunks)
+                    if length and not response.headers.get("Content-Encoding") and len(data) != length:
+                        raise ValueError(
+                            f"Incomplete media download: received {len(data):,} of {length:,} bytes."
+                        )
+                    break
+            await asyncio.sleep(wait_seconds)
         if not data:
             raise ValueError("The media URL returned an empty file.")
         logger.info("[R2V] STAGE=media_download_done role=%s bytes=%d mime=%s elapsed=%.2fs",
@@ -2076,6 +2094,8 @@ class VeniceVideoCog(commands.Cog):
                     image_id, len(binary),
                 )
             else:
+                if index > 1 and (urlparse(url).hostname or "").lower() == "i.imgur.com":
+                    await asyncio.sleep(2.0)
                 binary, mime = await self._download_r2v_url(url, role="image")
                 if image_id > 0:
                     with contextlib.suppress(Exception):
