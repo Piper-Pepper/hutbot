@@ -589,12 +589,14 @@ class R2VLibraryImageModal(discord.ui.Modal):
                 # rebuilding its View would also invalidate the old component IDs.
                 self.image.update(saved_image)
             else:
-                # New entries are still downloaded once to verify that the URL
-                # actually returns usable image media. Existing entries can be
-                # edited without making persistence depend on the remote host.
-                await self.cog._download_r2v_url(url, role="image")
-                await self.cog.r2v_projects.add_library_image(
+                # New entries are downloaded once for validation. Keep those
+                # bytes in the existing local library cache so future R2V jobs
+                # do not have to request the same image from the remote host.
+                binary, mime = await self.cog._download_r2v_url(url, role="image")
+                new_image_id = await self.cog.r2v_projects.add_library_image(
                     interaction.guild.id, interaction.user.id, name, url)
+                await self.cog.r2v_projects.cache_library_image(
+                    interaction.guild.id, interaction.user.id, new_image_id, binary, mime)
 
                 # Verify the new entry exists before reporting success.
                 current_images = await self.cog.r2v_projects.list_library_images(
@@ -684,7 +686,7 @@ class R2VImageSelectionView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             cache_token, prepared = await self.cog._prepare_r2v_image_session(
-                selected, self.model_key, self.owner_id
+                selected, self.model_key, self.owner_id, self.guild_id
             )
         except Exception as exc:
             logger.exception("[R2V] STAGE=pre_form_prepare_failed model=%s user=%s", self.model_key, self.owner_id)
@@ -2051,7 +2053,7 @@ class VeniceVideoCog(commands.Cog):
                          key=lambda key: self._r2v_prepared_sessions[key]["created_at"])
             self._r2v_prepared_sessions.pop(oldest, None)
 
-    async def _prepare_r2v_image_session(self, selected_images, model_key, owner_id):
+    async def _prepare_r2v_image_session(self, selected_images, model_key, owner_id, guild_id):
         """Download, validate and normalize references before opening the prompt modal."""
         self._prune_r2v_prepared_sessions()
         model_id = R2V_MODELS[model_key]["id"]
@@ -2061,7 +2063,25 @@ class VeniceVideoCog(commands.Cog):
             url = str(item.get("source_url") or "").strip()
             if not url:
                 raise ValueError(f"Image {index} has no source URL.")
-            binary, mime = await self._download_r2v_url(url, role="image")
+            image_id = safe_int(item.get("image_id"), 0)
+            cached_media = None
+            if image_id > 0:
+                cached_media = await self.r2v_projects.read_library_image_cache(
+                    guild_id, owner_id, image_id
+                )
+            if cached_media:
+                binary, mime = cached_media
+                logger.info(
+                    "[R2V] STAGE=library_cache_hit image_id=%s bytes=%d",
+                    image_id, len(binary),
+                )
+            else:
+                binary, mime = await self._download_r2v_url(url, role="image")
+                if image_id > 0:
+                    with contextlib.suppress(Exception):
+                        await self.r2v_projects.cache_library_image(
+                            guild_id, owner_id, image_id, binary, mime
+                        )
             image_error = check_source_image_for_model(model_id, binary)
             if image_error:
                 raise ValueError(f"Image {index}: {image_error}")
