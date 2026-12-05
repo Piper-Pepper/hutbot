@@ -493,7 +493,7 @@ def build_fresh_solved_post_embed(
     guild: Optional[discord.Guild], riddle: dict, solver_mention: str,
     solver_display_name: str, solver_avatar_url: Optional[str],
     submitted_answer: str, wrong_count: int = 0,
-    solution_image_filename: Optional[str] = None,
+    show_solution_url: bool = False,
 ) -> discord.Embed:
     """
     The big winner post – successor of the active riddle post.
@@ -532,14 +532,13 @@ def build_fresh_solved_post_embed(
     _add_timing_field(e, riddle)
     _add_rotation_field(e, riddle)
 
-    # Only ONE full-width image, and the solution picture is the one that adds
-    # information at this point.
-    if is_http_url(riddle.get("solution_url")):
-        if solution_image_filename:
-            e.set_image(url=f"attachment://{solution_image_filename}")
-        else:
-            e.set_image(url=riddle["solution_url"])
-    elif is_http_url(riddle.get("image_url")):
+    # The normal path sends the solution as a standalone SPOILER_ attachment.
+    # If downloading or uploading that attachment fails, show the original URL
+    # in the embed instead. This is intentionally visible: a missing image is
+    # worse than a non-spoiler fallback for this server's preference.
+    if show_solution_url and is_http_url(riddle.get("solution_url")):
+        e.set_image(url=riddle["solution_url"])
+    elif not is_http_url(riddle.get("solution_url")) and is_http_url(riddle.get("image_url")):
         e.set_image(url=riddle["image_url"])
     e.set_footer(text=footer_text(guild))
     return e

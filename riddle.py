@@ -21,47 +21,109 @@ SOLUTION_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
 
 async def make_solution_spoiler_file(url: str) -> Optional[discord.File]:
-    """Download a solution image and wrap it as a native Discord spoiler file."""
-    timeout = aiohttp.ClientTimeout(total=15)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, allow_redirects=True) as response:
-                response.raise_for_status()
+    """Download a complete solution image and wrap it as a native Discord spoiler.
 
-                content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
-                if not content_type.startswith("image/"):
-                    logger.warning(
-                        "Solution image URL did not return an image (content-type=%s)",
-                        content_type or "missing")
-                    return None
+    The download is streamed with a hard size limit, checked against
+    Content-Length when available, and retried for transient network/server
+    failures. A failed download returns None so the caller can show the
+    original URL as a visible fallback instead of losing the image.
+    """
+    max_attempts = 3
+    timeout = aiohttp.ClientTimeout(total=45, connect=10, sock_read=20)
+    headers = {
+        "User-Agent": "PipersGoonHut-RiddleBot/1.0",
+        # Best-effort request to avoid stale intermediary cache responses.
+        "Cache-Control": "no-cache, no-store, max-age=0",
+        "Pragma": "no-cache",
+    }
 
-                content_length = response.headers.get("Content-Length")
-                if content_length and int(content_length) > SOLUTION_IMAGE_MAX_BYTES:
-                    logger.warning("Solution image is too large for spoiler upload: %s bytes",
-                                   content_length)
-                    return None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(url, allow_redirects=True) as response:
+                    if response.status in (408, 425, 429) or response.status >= 500:
+                        raise aiohttp.ClientResponseError(
+                            request_info=response.request_info,
+                            history=response.history,
+                            status=response.status,
+                            message="temporary image host error",
+                            headers=response.headers,
+                        )
+                    response.raise_for_status()
 
-                data = await response.content.read(SOLUTION_IMAGE_MAX_BYTES + 1)
-                if not data or len(data) > SOLUTION_IMAGE_MAX_BYTES:
-                    logger.warning("Solution image is empty or exceeds the spoiler upload limit")
-                    return None
+                    content_type = (response.headers.get("Content-Type") or "")
+                    content_type = content_type.split(";", 1)[0].strip().lower()
+                    if not content_type.startswith("image/"):
+                        logger.warning(
+                            "Solution image URL returned non-image content (type=%s, status=%s)",
+                            content_type or "missing", response.status)
+                        return None
 
-                extension = mimetypes.guess_extension(content_type) or ".img"
-                if extension == ".jpe":
-                    extension = ".jpg"
+                    raw_length = response.headers.get("Content-Length")
+                    expected_length = None
+                    if raw_length:
+                        try:
+                            expected_length = int(raw_length)
+                        except (TypeError, ValueError):
+                            logger.warning("Invalid Content-Length for solution image: %r", raw_length)
+                        if expected_length is not None and expected_length > SOLUTION_IMAGE_MAX_BYTES:
+                            logger.warning(
+                                "Solution image too large for spoiler upload: %s bytes",
+                                expected_length)
+                            return None
 
-                # discord.py prefixes the filename with SPOILER_ when
-                # spoiler=True. The embed must use that final filename.
-                return discord.File(
-                    io.BytesIO(data),
-                    filename=f"solution{extension}",
-                    spoiler=True,
-                )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("Could not download solution image for spoiler upload")
-        return None
+                    # Read until EOF. StreamReader.read(n) can return fewer
+                    # bytes than requested, so a single read is not proof that
+                    # the complete image arrived.
+                    chunks = []
+                    total = 0
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        total += len(chunk)
+                        if total > SOLUTION_IMAGE_MAX_BYTES:
+                            logger.warning(
+                                "Solution image exceeded upload limit while streaming (%s bytes)",
+                                total)
+                            return None
+                        chunks.append(chunk)
+
+                    if total == 0:
+                        raise aiohttp.ClientPayloadError("empty solution image response")
+                    if expected_length is not None and total != expected_length:
+                        raise aiohttp.ClientPayloadError(
+                            f"incomplete solution image: received {total} of {expected_length} bytes")
+
+                    data = b"".join(chunks)
+                    extension = mimetypes.guess_extension(content_type) or ".img"
+                    if extension in (".jpe", ".jfif"):
+                        extension = ".jpg"
+
+                    logger.info(
+                        "Downloaded solution image successfully (%s bytes, %s, attempt %s/%s)",
+                        total, content_type, attempt, max_attempts)
+                    return discord.File(
+                        io.BytesIO(data),
+                        filename=f"solution{extension}",
+                        spoiler=True,
+                    )
+
+        except asyncio.CancelledError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if attempt >= max_attempts:
+                logger.warning(
+                    "Solution image download failed after %s attempts; using visible URL fallback: %s",
+                    max_attempts, exc)
+                return None
+            delay = 0.75 * attempt
+            logger.warning(
+                "Solution image download attempt %s/%s failed (%s); retrying in %.2fs",
+                attempt, max_attempts, exc, delay)
+            await asyncio.sleep(delay)
+        except Exception:
+            logger.exception("Unexpected error while downloading solution image")
+            return None
+
+    return None
 
 
 from riddle_core import (
@@ -1482,10 +1544,13 @@ class RiddleCog(commands.Cog):
         if ch is not None:
             # ---- 4) fresh big solved post (no pings) ----
             try:
-                # Only the actual solution image is hidden. If downloading
-                # it fails, the embed builder keeps its original remote URL as
-                # a graceful fallback. The original riddle image fallback
-                # remains visible, and the separate ping post is untouched.
+                # The solution image is sent as a standalone native Discord
+                # spoiler attachment. It must NOT be rendered via attachment://
+                # inside the embed, because that loses Discord's reveal control.
+                # If downloading/uploading fails, omit the solution image rather
+                # than exposing its remote URL without a spoiler. The original
+                # riddle image remains the fallback only when no solution image
+                # is configured; the separate ping post is untouched.
                 solution_file = None
                 solution_url = riddle_row.get("solution_url")
                 if is_http_url(solution_url):
@@ -1494,8 +1559,7 @@ class RiddleCog(commands.Cog):
                 solved_embed = build_fresh_solved_post_embed(
                     guild, riddle_row, solver_mention, solver_name,
                     solver_avatar, submitted_answer, wrong_count,
-                    solution_image_filename=(solution_file.filename
-                                             if solution_file else None))
+                    show_solution_url=(solution_file is None))
 
                 send_kwargs = {
                     "embed": solved_embed,
@@ -1509,15 +1573,16 @@ class RiddleCog(commands.Cog):
                 except discord.HTTPException:
                     if solution_file is None:
                         raise
-                    # Upload failures must not prevent the solved record from
-                    # being posted. Retry with the original hosted image URL.
+                    # If Discord rejects the spoiler upload, publish the solved
+                    # record anyway and show the original solution URL normally.
                     solution_file.close()
                     logger.exception(
-                        "Spoiler attachment upload failed; retrying solved post with remote image")
+                        "Spoiler attachment upload failed; retrying solved post with visible remote image")
                     fresh_msg = await ch.send(
                         embed=build_fresh_solved_post_embed(
                             guild, riddle_row, solver_mention, solver_name,
-                            solver_avatar, submitted_answer, wrong_count),
+                            solver_avatar, submitted_answer, wrong_count,
+                            show_solution_url=True),
                         allowed_mentions=discord.AllowedMentions.none())
 
                 await self.repo.set_solved_post_ref(rid, fresh_msg.channel.id, fresh_msg.id)
