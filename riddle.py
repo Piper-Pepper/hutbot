@@ -3,11 +3,66 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import mimetypes
 from typing import Optional
+
+import aiohttp
 
 import discord
 from discord import app_commands, Interaction, Role
 from discord.ext import commands
+
+
+# Discord only applies its native image spoiler to uploaded attachments.
+# Keep the download deliberately small so a configured URL cannot stall the
+# solve flow or exceed the usual Discord upload limit.
+SOLUTION_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+
+
+async def make_solution_spoiler_file(url: str) -> Optional[discord.File]:
+    """Download a solution image and wrap it as a native Discord spoiler file."""
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, allow_redirects=True) as response:
+                response.raise_for_status()
+
+                content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                if not content_type.startswith("image/"):
+                    logger.warning(
+                        "Solution image URL did not return an image (content-type=%s)",
+                        content_type or "missing")
+                    return None
+
+                content_length = response.headers.get("Content-Length")
+                if content_length and int(content_length) > SOLUTION_IMAGE_MAX_BYTES:
+                    logger.warning("Solution image is too large for spoiler upload: %s bytes",
+                                   content_length)
+                    return None
+
+                data = await response.content.read(SOLUTION_IMAGE_MAX_BYTES + 1)
+                if not data or len(data) > SOLUTION_IMAGE_MAX_BYTES:
+                    logger.warning("Solution image is empty or exceeds the spoiler upload limit")
+                    return None
+
+                extension = mimetypes.guess_extension(content_type) or ".img"
+                if extension == ".jpe":
+                    extension = ".jpg"
+
+                # discord.py prefixes the filename with SPOILER_ when
+                # spoiler=True. The embed must use that final filename.
+                return discord.File(
+                    io.BytesIO(data),
+                    filename=f"solution{extension}",
+                    spoiler=True,
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Could not download solution image for spoiler upload")
+        return None
+
 
 from riddle_core import (
     RIDDLE_GUILD_ID, RIDDLE_CHANNEL_ID, VOTE_CHANNEL_ID,
@@ -1427,11 +1482,44 @@ class RiddleCog(commands.Cog):
         if ch is not None:
             # ---- 4) fresh big solved post (no pings) ----
             try:
-                fresh_msg = await ch.send(
-                    embed=build_fresh_solved_post_embed(
-                        guild, riddle_row, solver_mention, solver_name,
-                        solver_avatar, submitted_answer, wrong_count),
-                    allowed_mentions=discord.AllowedMentions.none())
+                # Only the actual solution image is hidden. If downloading
+                # it fails, the embed builder keeps its original remote URL as
+                # a graceful fallback. The original riddle image fallback
+                # remains visible, and the separate ping post is untouched.
+                solution_file = None
+                solution_url = riddle_row.get("solution_url")
+                if is_http_url(solution_url):
+                    solution_file = await make_solution_spoiler_file(solution_url)
+
+                solved_embed = build_fresh_solved_post_embed(
+                    guild, riddle_row, solver_mention, solver_name,
+                    solver_avatar, submitted_answer, wrong_count,
+                    solution_image_filename=(solution_file.filename
+                                             if solution_file else None))
+
+                send_kwargs = {
+                    "embed": solved_embed,
+                    "allowed_mentions": discord.AllowedMentions.none(),
+                }
+                if solution_file is not None:
+                    send_kwargs["file"] = solution_file
+
+                try:
+                    fresh_msg = await ch.send(**send_kwargs)
+                except discord.HTTPException:
+                    if solution_file is None:
+                        raise
+                    # Upload failures must not prevent the solved record from
+                    # being posted. Retry with the original hosted image URL.
+                    solution_file.close()
+                    logger.exception(
+                        "Spoiler attachment upload failed; retrying solved post with remote image")
+                    fresh_msg = await ch.send(
+                        embed=build_fresh_solved_post_embed(
+                            guild, riddle_row, solver_mention, solver_name,
+                            solver_avatar, submitted_answer, wrong_count),
+                        allowed_mentions=discord.AllowedMentions.none())
+
                 await self.repo.set_solved_post_ref(rid, fresh_msg.channel.id, fresh_msg.id)
                 # Local copy as well – everything below builds its jump links
                 # from this dict, not from a second DB read.
