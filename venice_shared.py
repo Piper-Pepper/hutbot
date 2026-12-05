@@ -1981,6 +1981,8 @@ VENICE_VIDEO_R2V_MODEL_SEEDANCE = env_str(
     "VENICE_VIDEO_R2V_MODEL_SEEDANCE", "seedance-2-0-reference-to-video-basic")
 VENICE_VIDEO_R2V_MODEL_WAN3 = env_str(
     "VENICE_VIDEO_R2V_MODEL_WAN3", "wan-3-0-reference-to-video")
+VENICE_VIDEO_R2V_MODEL_WAN3_PRO = env_str(
+    "VENICE_VIDEO_R2V_MODEL_WAN3_PRO", "wan-3-0-pro-reference-to-video")
 
 # Backwards-compatible aliases for older imports.
 VENICE_VIDEO_I2V_MODEL_ENHANCED = VENICE_VIDEO_I2V_MODEL_WAN3
@@ -2138,6 +2140,29 @@ R2V_MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "prompt_limit": 20000,
         "audio": False,
         "audio_input": False,
+        "min_short_side": 240,
+        "min_aspect_ratio": None,
+        "max_aspect_ratio": None,
+        "est_seconds_per_second": 40,
+        "uncensored": True,
+    },
+    VENICE_VIDEO_R2V_MODEL_WAN3_PRO: {
+        "id": VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
+        "label": "WAN 3.0 Pro Reference",
+        "button_label": "WAN 3.0 Pro Reference",
+        "resolution": "1080p",
+        "default_resolution": "1080p",
+        "resolutions": ["1080p", "2k", "4k"],
+        "durations": [2, 5, 10, 15, 20, 25, 30],
+        "aspects": ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+        "aspect_ratios": ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+        "default_aspect": "16:9",
+        "prompt_limit": 20000,
+        # The model can generate audio, but does not accept audio as input.
+        "audio": False,
+        "audio_input": False,
+        "audio_output": True,
+        "audio_configurable": True,
         "min_short_side": 240,
         "min_aspect_ratio": None,
         "max_aspect_ratio": None,

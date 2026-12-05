@@ -39,6 +39,7 @@ from venice_shared import (
     VENICE_VIDEO_R2V_MODEL_MINIMAX,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE,
     VENICE_VIDEO_R2V_MODEL_WAN3,
+    VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
     T2VStarterView,
     build_generation_success_text,
     build_progress_embed,
@@ -102,15 +103,18 @@ VENICE_VIDEO_I2V_MODEL_DEFAULT = os.getenv("VENICE_VIDEO_I2V_MODEL", DEFAULT_VID
 MINIMAX_H3_CHILI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_MINIMAX
 SEEDANCE_2_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE
 WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
+WAN_3_PRO_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3_PRO
 R2V_MODELS = {
     "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
     "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
     "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
+    "wan3pro": R2V_MODEL_PROFILES[WAN_3_PRO_R2V_MODEL],
 }
 R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
     app_commands.Choice(name="Seedance 2.0", value="seedance"),
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
+    app_commands.Choice(name="WAN 3.0 Pro Reference", value="wan3pro"),
 ]
 # Per-model reference image limits. Audio is a separate optional upload
 # and is limited to exactly one file by its FileUpload component and validation.
@@ -120,6 +124,7 @@ R2V_IMAGE_LIMITS = {
     "minimax": 20,
     "seedance": 20,
     "wan3": 20,
+    "wan3pro": 20,
 }
 
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
