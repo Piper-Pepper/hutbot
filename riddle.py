@@ -1556,10 +1556,13 @@ class RiddleCog(commands.Cog):
                 # 1) The permanent solved record contains the riddle, answer
                 #    and solution text, but no image. This keeps the solution
                 #    readable before the separate image reveal.
+                # If the image could not be downloaded, put its original URL
+                # directly in the solved embed as a visible fallback.
                 solved_embed = build_fresh_solved_post_embed(
                     guild, riddle_row, solver_mention, solver_name,
                     solver_avatar, submitted_answer, wrong_count,
-                    show_solution_url=False)
+                    show_solution_url=(solution_file is None and
+                                       is_http_url(solution_url)))
 
                 fresh_msg = await ch.send(
                     embed=solved_embed,
@@ -1583,7 +1586,24 @@ class RiddleCog(commands.Cog):
                         solution_file.close()
                         logger.exception(
                             "Could not post the solution image spoiler; "
-                            "keeping the solved record and winner announcement")
+                            "falling back to the original solution image URL")
+                        # The solved record was already posted without an image.
+                        # Edit it now so a failed Discord attachment upload does
+                        # not silently leave the solution image out altogether.
+                        if is_http_url(solution_url):
+                            try:
+                                fallback_embed = build_fresh_solved_post_embed(
+                                    guild, riddle_row, solver_mention, solver_name,
+                                    solver_avatar, submitted_answer, wrong_count,
+                                    show_solution_url=True)
+                                await fresh_msg.edit(
+                                    embed=fallback_embed,
+                                    allowed_mentions=discord.AllowedMentions.none())
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception(
+                                    "Could not add solution image URL fallback to solved post")
                 # Local copy as well – everything below builds its jump links
                 # from this dict, not from a second DB read.
                 riddle_row["solved_post_channel_id"] = fresh_msg.channel.id
