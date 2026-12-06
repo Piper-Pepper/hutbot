@@ -1544,48 +1544,46 @@ class RiddleCog(commands.Cog):
         if ch is not None:
             # ---- 4) fresh big solved post (no pings) ----
             try:
-                # The solution image is sent as a standalone native Discord
-                # spoiler attachment. It must NOT be rendered via attachment://
-                # inside the embed, because that loses Discord's reveal control.
-                # If downloading/uploading fails, omit the solution image rather
-                # than exposing its remote URL without a spoiler. The original
-                # riddle image remains the fallback only when no solution image
-                # is configured; the separate ping post is untouched.
+                # The solution image is sent as its own native Discord spoiler
+                # message AFTER the solution text and BEFORE the winner ping.
+                # It must NOT be rendered via attachment:// inside an embed,
+                # because that loses Discord's reveal control.
                 solution_file = None
                 solution_url = riddle_row.get("solution_url")
                 if is_http_url(solution_url):
                     solution_file = await make_solution_spoiler_file(solution_url)
 
+                # 1) The permanent solved record contains the riddle, answer
+                #    and solution text, but no image. This keeps the solution
+                #    readable before the separate image reveal.
                 solved_embed = build_fresh_solved_post_embed(
                     guild, riddle_row, solver_mention, solver_name,
                     solver_avatar, submitted_answer, wrong_count,
-                    show_solution_url=(solution_file is None))
+                    show_solution_url=False)
 
-                send_kwargs = {
-                    "embed": solved_embed,
-                    "allowed_mentions": discord.AllowedMentions.none(),
-                }
-                if solution_file is not None:
-                    send_kwargs["file"] = solution_file
-
-                try:
-                    fresh_msg = await ch.send(**send_kwargs)
-                except discord.HTTPException:
-                    if solution_file is None:
-                        raise
-                    # If Discord rejects the spoiler upload, publish the solved
-                    # record anyway and show the original solution URL normally.
-                    solution_file.close()
-                    logger.exception(
-                        "Spoiler attachment upload failed; retrying solved post with visible remote image")
-                    fresh_msg = await ch.send(
-                        embed=build_fresh_solved_post_embed(
-                            guild, riddle_row, solver_mention, solver_name,
-                            solver_avatar, submitted_answer, wrong_count,
-                            show_solution_url=True),
-                        allowed_mentions=discord.AllowedMentions.none())
+                fresh_msg = await ch.send(
+                    embed=solved_embed,
+                    allowed_mentions=discord.AllowedMentions.none())
 
                 await self.repo.set_solved_post_ref(rid, fresh_msg.channel.id, fresh_msg.id)
+
+                # 2) Put the image directly AFTER the solution text and BEFORE
+                #    the winner ping/announcement. The filename is a native
+                #    Discord spoiler (SPOILER_...), and the English label is
+                #    ordinary message content above the attachment.
+                if solution_file is not None:
+                    try:
+                        await ch.send(
+                            content="🖼️ **Solution Image (Spoiler)**",
+                            file=solution_file,
+                            allowed_mentions=discord.AllowedMentions.none())
+                    except asyncio.CancelledError:
+                        raise
+                    except discord.HTTPException:
+                        solution_file.close()
+                        logger.exception(
+                            "Could not post the solution image spoiler; "
+                            "keeping the solved record and winner announcement")
                 # Local copy as well – everything below builds its jump links
                 # from this dict, not from a second DB read.
                 riddle_row["solved_post_channel_id"] = fresh_msg.channel.id
