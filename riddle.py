@@ -100,9 +100,12 @@ async def make_solution_spoiler_file(url: str) -> Optional[discord.File]:
                     logger.info(
                         "Downloaded solution image successfully (%s bytes, %s, attempt %s/%s)",
                         total, content_type, attempt, max_attempts)
+                    # Set the native spoiler prefix explicitly as well as the
+                    # discord.py flag. Discord determines attachment spoilers
+                    # from the uploaded filename (SPOILER_...).
                     return discord.File(
                         io.BytesIO(data),
-                        filename=f"solution{extension}",
+                        filename=f"SPOILER_solution{extension}",
                         spoiler=True,
                     )
 
@@ -1554,15 +1557,12 @@ class RiddleCog(commands.Cog):
                     solution_file = await make_solution_spoiler_file(solution_url)
 
                 # 1) The permanent solved record contains the riddle, answer
-                #    and solution text, but no image. This keeps the solution
-                #    readable before the separate image reveal.
-                # If the image could not be downloaded, put its original URL
-                # directly in the solved embed as a visible fallback.
+                #    and solution text, but never embeds the solution image:
+                #    Discord embed images cannot carry a native spoiler reveal.
                 solved_embed = build_fresh_solved_post_embed(
                     guild, riddle_row, solver_mention, solver_name,
                     solver_avatar, submitted_answer, wrong_count,
-                    show_solution_url=(solution_file is None and
-                                       is_http_url(solution_url)))
+                    show_solution_url=False)
 
                 fresh_msg = await ch.send(
                     embed=solved_embed,
@@ -1570,40 +1570,32 @@ class RiddleCog(commands.Cog):
 
                 await self.repo.set_solved_post_ref(rid, fresh_msg.channel.id, fresh_msg.id)
 
-                # 2) Put the image directly AFTER the solution text and BEFORE
-                #    the winner ping/announcement. The filename is a native
-                #    Discord spoiler (SPOILER_...), and the English label is
-                #    ordinary message content above the attachment.
+                # 2) Upload the solution image as a separate native Discord
+                #    spoiler attachment, with a label identifying its riddle.
+                #    If upload/download fails, keep the same label and provide
+                #    only a spoiler-hidden link.
+                solution_image_label = f"🖼️ **Solution Image for Riddle #{rid}**"
                 if solution_file is not None:
                     try:
                         await ch.send(
-                            content="🖼️ **Solution Image (Spoiler)**",
+                            content=solution_image_label,
                             file=solution_file,
                             allowed_mentions=discord.AllowedMentions.none())
                     except asyncio.CancelledError:
                         raise
                     except discord.HTTPException:
                         solution_file.close()
-                        logger.exception(
-                            "Could not post the solution image spoiler; "
-                            "falling back to the original solution image URL")
-                        # The solved record was already posted without an image.
-                        # Edit it now so a failed Discord attachment upload does
-                        # not silently leave the solution image out altogether.
+                        logger.exception("Could not upload the solution image spoiler")
                         if is_http_url(solution_url):
-                            try:
-                                fallback_embed = build_fresh_solved_post_embed(
-                                    guild, riddle_row, solver_mention, solver_name,
-                                    solver_avatar, submitted_answer, wrong_count,
-                                    show_solution_url=True)
-                                await fresh_msg.edit(
-                                    embed=fallback_embed,
-                                    allowed_mentions=discord.AllowedMentions.none())
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception:
-                                logger.exception(
-                                    "Could not add solution image URL fallback to solved post")
+                            await ch.send(
+                                content=f"{solution_image_label}\n||[Reveal solution image]({solution_url})||",
+                                allowed_mentions=discord.AllowedMentions.none())
+                elif is_http_url(solution_url):
+                    logger.warning(
+                        "Solution image could not be downloaded; posting spoiler-hidden link")
+                    await ch.send(
+                        content=f"{solution_image_label}\n||[Reveal solution image]({solution_url})||",
+                        allowed_mentions=discord.AllowedMentions.none())
                 # Local copy as well – everything below builds its jump links
                 # from this dict, not from a second DB read.
                 riddle_row["solved_post_channel_id"] = fresh_msg.channel.id
