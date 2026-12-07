@@ -39,6 +39,7 @@ from venice_shared import (
     VENICE_VIDEO_R2V_MODEL_MINIMAX,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI,
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE_FAST,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH,
     VENICE_VIDEO_R2V_MODEL_WAN3,
     VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
@@ -105,6 +106,7 @@ VENICE_VIDEO_I2V_MODEL_DEFAULT = os.getenv("VENICE_VIDEO_I2V_MODEL", DEFAULT_VID
 MINIMAX_H3_CHILI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_MINIMAX
 SEEDANCE_2_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE
 SEEDANCE_2_MINI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI
+SEEDANCE_2_FAST_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_FAST
 SEEDANCE_25_FLASH_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH
 WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
 WAN_3_PRO_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3_PRO
@@ -112,6 +114,7 @@ R2V_MODELS = {
     "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
     "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
     "seedance_mini": R2V_MODEL_PROFILES[SEEDANCE_2_MINI_R2V_MODEL],
+    "seedance_fast": R2V_MODEL_PROFILES[SEEDANCE_2_FAST_R2V_MODEL],
     "seedance_25_flash": R2V_MODEL_PROFILES[SEEDANCE_25_FLASH_R2V_MODEL],
     "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
     "wan3pro": R2V_MODEL_PROFILES[WAN_3_PRO_R2V_MODEL],
@@ -120,6 +123,7 @@ R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
     app_commands.Choice(name="Seedance 2.0", value="seedance"),
     app_commands.Choice(name="Seedance 2.0 Mini R2V", value="seedance_mini"),
+    app_commands.Choice(name="Seedance 2.0 Fast R2V", value="seedance_fast"),
     app_commands.Choice(name="Seedance 2.5 Flash R2V", value="seedance_25_flash"),
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
     app_commands.Choice(name="WAN 3.0 Pro Reference", value="wan3pro"),
@@ -132,6 +136,7 @@ R2V_IMAGE_LIMITS = {
     "minimax": 20,
     "seedance": 20,
     "seedance_mini": 20,
+    "seedance_fast": 10,
     "seedance_25_flash": 10,
     "wan3": 20,
     "wan3pro": 20,
@@ -1982,7 +1987,7 @@ class VeniceVideoCog(commands.Cog):
 
     @app_commands.command(
         name="r2v",
-        description="Create a reference-to-video clip with MiniMax, Seedance or WAN 3.0.",
+        description="Create a reference-to-video clip with Seedance, MiniMax or WAN.",
     )
     @app_commands.describe(
         model="Choose the reference-to-video model first.",
