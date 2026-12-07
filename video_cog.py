@@ -38,6 +38,7 @@ from venice_shared import (
     R2V_MODEL_PROFILES,
     VENICE_VIDEO_R2V_MODEL_MINIMAX,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE,
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI,
     VENICE_VIDEO_R2V_MODEL_WAN3,
     VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
     T2VStarterView,
@@ -102,17 +103,20 @@ VENICE_VIDEO_I2V_MODEL_DEFAULT = os.getenv("VENICE_VIDEO_I2V_MODEL", DEFAULT_VID
 # Reference-to-video models exposed through the unified /r2v command.
 MINIMAX_H3_CHILI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_MINIMAX
 SEEDANCE_2_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE
+SEEDANCE_2_MINI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI
 WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
 WAN_3_PRO_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3_PRO
 R2V_MODELS = {
     "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
     "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
+    "seedance_mini": R2V_MODEL_PROFILES[SEEDANCE_2_MINI_R2V_MODEL],
     "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
     "wan3pro": R2V_MODEL_PROFILES[WAN_3_PRO_R2V_MODEL],
 }
 R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
     app_commands.Choice(name="Seedance 2.0", value="seedance"),
+    app_commands.Choice(name="Seedance 2.0 Mini R2V", value="seedance_mini"),
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
     app_commands.Choice(name="WAN 3.0 Pro Reference", value="wan3pro"),
 ]
@@ -123,6 +127,7 @@ R2V_MODEL_CHOICES = [
 R2V_IMAGE_LIMITS = {
     "minimax": 20,
     "seedance": 20,
+    "seedance_mini": 20,
     "wan3": 20,
     "wan3pro": 20,
 }

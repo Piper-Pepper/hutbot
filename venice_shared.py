@@ -1979,6 +1979,8 @@ VENICE_VIDEO_R2V_MODEL_MINIMAX = env_str(
     "VENICE_VIDEO_R2V_MODEL_MINIMAX", "minimax-h3-chili-reference-to-video")
 VENICE_VIDEO_R2V_MODEL_SEEDANCE = env_str(
     "VENICE_VIDEO_R2V_MODEL_SEEDANCE", "seedance-2-0-reference-to-video-basic")
+VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI = env_str(
+    "VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI", "seedance-2-0-mini-reference-to-video-basic")
 VENICE_VIDEO_R2V_MODEL_WAN3 = env_str(
     "VENICE_VIDEO_R2V_MODEL_WAN3", "wan-3-0-reference-to-video")
 VENICE_VIDEO_R2V_MODEL_WAN3_PRO = env_str(
@@ -2120,6 +2122,31 @@ R2V_MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "prompt_limit": 10000,
         "audio": True,
         "audio_input": True,
+        "min_short_side": 300,
+        "min_aspect_ratio": 0.4,
+        "max_aspect_ratio": 2.5,
+        "est_seconds_per_second": 40,
+        "uncensored": False,
+    },
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI: {
+        "id": VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI,
+        "label": "Seedance 2.0 Mini R2V",
+        "button_label": "Seedance 2.0 Mini R2V",
+        "model_type": "image-to-video",
+        "description": "Reference-driven Seedance 2.0 Mini video generation with optional audio input.",
+        "resolution": "720p",
+        "default_resolution": "720p",
+        "resolutions": ["720p", "480p"],
+        "durations": list(range(4, 16)),
+        "aspects": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "default_aspect": "16:9",
+        "prompt_limit": 10000,
+        "audio": True,
+        "audio_input": True,
+        "audio_configurable": True,
+        "per_reference_audio": False,
+        "video_input": False,
         "min_short_side": 300,
         "min_aspect_ratio": 0.4,
         "max_aspect_ratio": 2.5,
