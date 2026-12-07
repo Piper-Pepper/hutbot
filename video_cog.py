@@ -958,11 +958,21 @@ class VeniceVideoCog(commands.Cog):
         guild_icon_url: Optional[str], note: str = "", resolution_override: Optional[str] = None,
     ) -> discord.Embed:
         embed = discord.Embed(color=discord.Color.dark_magenta(), timestamp=utc_now())
-        embed.add_field(name="Prompt",
-                        value=f"```{codeblock_safe(trim(prompt, 1500))}```",
-                        inline=False)
+
+        # Discord limits each embed field value to 1024 characters. Keep a
+        # strict margin instead of wrapping the prompt in code fences, whose
+        # extra characters previously pushed long prompts over the API limit.
+        prompt_value = str(prompt or "")
+        if len(prompt_value) > 1000:
+            prompt_value = prompt_value[:997] + "..."
+        embed.add_field(name="Prompt", value=prompt_value or "No prompt provided.", inline=False)
+
         if note:
-            embed.add_field(name="Note", value=note, inline=False)
+            note_value = str(note)
+            if len(note_value) > 1000:
+                note_value = note_value[:997] + "..."
+            embed.add_field(name="Note", value=note_value, inline=False)
+
         display_label = next((spec["label"] for spec in R2V_MODELS.values() if spec["id"] == model_id), get_model_label(model_id))
         embed.set_footer(
             text=(f"🎞️ {display_label} "
@@ -970,6 +980,44 @@ class VeniceVideoCog(commands.Cog):
             icon_url=guild_icon_url,
         )
         return embed
+
+    async def _send_video_attachment(
+        self,
+        channel: discord.abc.Messageable,
+        *,
+        content: str,
+        embed: Optional[discord.Embed],
+        file_path: Path,
+        filename: str,
+        allowed_mentions: discord.AllowedMentions,
+    ) -> discord.Message:
+        """Post a video attachment; retry without its embed if Discord rejects the embed body."""
+        try:
+            with open(file_path, "rb") as fh:
+                return await channel.send(
+                    content=content,
+                    embed=embed,
+                    file=discord.File(fh, filename=filename),
+                    allowed_mentions=allowed_mentions,
+                )
+        except discord.HTTPException as exc:
+            # 50035 is Discord's Invalid Form Body response. The file upload
+            # was rejected with the message, so reopen it and retry without
+            # the optional embed. Other HTTP errors must keep their normal path.
+            if embed is None or getattr(exc, "code", None) != 50035:
+                raise
+
+            logger.warning(
+                "Discord rejected the video result embed (50035); retrying "
+                "the attachment without an embed. filename=%s",
+                filename,
+            )
+            with open(file_path, "rb") as fh:
+                return await channel.send(
+                    content=content,
+                    file=discord.File(fh, filename=filename),
+                    allowed_mentions=allowed_mentions,
+                )
 
     # ---------- cleanup ----------
     def _is_progress_leak_post(self, msg: discord.Message) -> bool:
@@ -1614,16 +1662,17 @@ class VeniceVideoCog(commands.Cog):
                         f"Part **{part_index}/{total_parts}**"
                     )
                     first_part = part_index == 1
-                    with open(part_path, "rb") as fh:
-                        part_post = await target_channel.send(
-                            content=part_content,
-                            embed=(self._result_embed(
-                                prompt, seconds, model_id, guild_icon_url,
-                                note, resolution_override) if first_part else None),
-                            file=discord.File(fh, filename=part_filename),
-                            allowed_mentions=discord.AllowedMentions(
-                                users=True, roles=False, everyone=False),
-                        )
+                    part_post = await self._send_video_attachment(
+                        target_channel,
+                        content=part_content,
+                        embed=(self._result_embed(
+                            prompt, seconds, model_id, guild_icon_url,
+                            note, resolution_override) if first_part else None),
+                        file_path=part_path,
+                        filename=part_filename,
+                        allowed_mentions=discord.AllowedMentions(
+                            users=True, roles=False, everyone=False),
+                    )
                     keep_ids.add(part_post.id)
                     if video_post is None:
                         video_post = part_post
@@ -1641,17 +1690,18 @@ class VeniceVideoCog(commands.Cog):
                     "[VID %s] STAGE=discord_upload_begin bytes=%s upload_limit=%s",
                     request_id, raw_size, upload_limit,
                 )
-                with open(upload_path, "rb") as fh:
-                    video_post = await target_channel.send(
-                        content=(f"{SERVER_ANIM_ICON} 🎬 **Video** • "
-                                 f"{interaction.user.mention} • ▶ **CLICK TO PLAY**"),
-                        embed=self._result_embed(
-                            prompt, seconds, model_id, guild_icon_url,
-                            note, resolution_override),
-                        file=discord.File(fh, filename="AI_video.mp4"),
-                        allowed_mentions=discord.AllowedMentions(
-                            users=True, roles=False, everyone=False),
-                    )
+                video_post = await self._send_video_attachment(
+                    target_channel,
+                    content=(f"{SERVER_ANIM_ICON} 🎬 **Video** • "
+                             f"{interaction.user.mention} • ▶ **CLICK TO PLAY**"),
+                    embed=self._result_embed(
+                        prompt, seconds, model_id, guild_icon_url,
+                        note, resolution_override),
+                    file_path=upload_path,
+                    filename="AI_video.mp4",
+                    allowed_mentions=discord.AllowedMentions(
+                        users=True, roles=False, everyone=False),
+                )
                 keep_ids.add(video_post.id)
                 logger.info(
                     "[VID %s] STAGE=discord_upload_done message_id=%s",
