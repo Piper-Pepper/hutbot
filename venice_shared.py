@@ -1973,6 +1973,8 @@ VENICE_VIDEO_T2V_MODEL_LTX25 = env_str(
     "VENICE_VIDEO_T2V_MODEL_LTX25", "ltx-2-5-pro-text-to-video")
 VENICE_VIDEO_T2V_MODEL_MINIMAX = env_str(
     "VENICE_VIDEO_T2V_MODEL_MINIMAX", "minimax-h3-max-text-to-video")
+VENICE_VIDEO_T2V_MODEL_SEEDANCE_FAST = env_str(
+    "VENICE_VIDEO_T2V_MODEL_SEEDANCE_FAST", "seedance-2-0-fast-text-to-video-basic")
 
 # --- reference-to-video model IDs ---
 VENICE_VIDEO_R2V_MODEL_MINIMAX = env_str(
@@ -1981,6 +1983,9 @@ VENICE_VIDEO_R2V_MODEL_SEEDANCE = env_str(
     "VENICE_VIDEO_R2V_MODEL_SEEDANCE", "seedance-2-0-reference-to-video-basic")
 VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI = env_str(
     "VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI", "seedance-2-0-mini-reference-to-video-basic")
+VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH = env_str(
+    "VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH",
+    "seedance-2-5-flash-reference-to-video-basic")
 VENICE_VIDEO_R2V_MODEL_WAN3 = env_str(
     "VENICE_VIDEO_R2V_MODEL_WAN3", "wan-3-0-reference-to-video")
 VENICE_VIDEO_R2V_MODEL_WAN3_PRO = env_str(
@@ -2082,6 +2087,19 @@ TEXT_VIDEO_MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "est_seconds_per_second": 35,
         "uncensored": True,
     },
+    VENICE_VIDEO_T2V_MODEL_SEEDANCE_FAST: {
+        "button_label": "Seedance 2.0 Fast",
+        "button_style": discord.ButtonStyle.success,
+        "resolution": "720p",
+        "durations": list(range(4, 16)),
+        "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "default_aspect": "16:9",
+        "prompt_limit": 3500,
+        "est_seconds_per_second": 30,
+        "audio": True,
+        "audio_input": False,
+        "uncensored": False,
+    },
 }
 
 # Reference-to-video models exposed through the unified /r2v command.
@@ -2142,6 +2160,30 @@ R2V_MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
         "default_aspect": "16:9",
         "prompt_limit": 10000,
+        "audio": True,
+        "audio_input": True,
+        "audio_configurable": True,
+        "per_reference_audio": False,
+        "video_input": False,
+        "min_short_side": 300,
+        "min_aspect_ratio": 0.4,
+        "max_aspect_ratio": 2.5,
+        "est_seconds_per_second": 40,
+        "uncensored": False,
+    },
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH: {
+        "id": VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH,
+        "label": "Seedance 2.5 Flash R2V",
+        "button_label": "Seedance 2.5 Flash R2V",
+        "model_type": "image-to-video",
+        "resolution": "720p",
+        "default_resolution": "720p",
+        "resolutions": ["720p", "480p"],
+        "durations": list(range(4, 31)),
+        "aspects": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "default_aspect": "16:9",
+        "prompt_limit": 15000,
         "audio": True,
         "audio_input": True,
         "audio_configurable": True,

@@ -39,6 +39,7 @@ from venice_shared import (
     VENICE_VIDEO_R2V_MODEL_MINIMAX,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE,
     VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI,
+    VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH,
     VENICE_VIDEO_R2V_MODEL_WAN3,
     VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
     T2VStarterView,
@@ -104,12 +105,14 @@ VENICE_VIDEO_I2V_MODEL_DEFAULT = os.getenv("VENICE_VIDEO_I2V_MODEL", DEFAULT_VID
 MINIMAX_H3_CHILI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_MINIMAX
 SEEDANCE_2_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE
 SEEDANCE_2_MINI_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_MINI
+SEEDANCE_25_FLASH_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH
 WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
 WAN_3_PRO_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3_PRO
 R2V_MODELS = {
     "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
     "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
     "seedance_mini": R2V_MODEL_PROFILES[SEEDANCE_2_MINI_R2V_MODEL],
+    "seedance_25_flash": R2V_MODEL_PROFILES[SEEDANCE_25_FLASH_R2V_MODEL],
     "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
     "wan3pro": R2V_MODEL_PROFILES[WAN_3_PRO_R2V_MODEL],
 }
@@ -117,6 +120,7 @@ R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
     app_commands.Choice(name="Seedance 2.0", value="seedance"),
     app_commands.Choice(name="Seedance 2.0 Mini R2V", value="seedance_mini"),
+    app_commands.Choice(name="Seedance 2.5 Flash R2V", value="seedance_25_flash"),
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
     app_commands.Choice(name="WAN 3.0 Pro Reference", value="wan3pro"),
 ]
@@ -128,6 +132,7 @@ R2V_IMAGE_LIMITS = {
     "minimax": 20,
     "seedance": 20,
     "seedance_mini": 20,
+    "seedance_25_flash": 10,
     "wan3": 20,
     "wan3pro": 20,
 }
@@ -1615,6 +1620,9 @@ class VeniceVideoCog(commands.Cog):
             guild_icon_url = guild.icon.url if (guild and guild.icon) else None
             upload_limit = channel_upload_limit_bytes(target_channel)
             raw_size = file_size(media_path)
+            # Unique, sortable attachment name; UTC keeps it consistent on Railway.
+            output_stamp = utc_now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+            output_basename = f"AI-Video_{output_stamp}"
             note = ""
             upload_path = media_path
 
@@ -1637,7 +1645,7 @@ class VeniceVideoCog(commands.Cog):
                 note = (
                     f"📦 Original video split into **{total_parts} parts** "
                     f"without re-encoding. Download every attachment, keep all "
-                    f"parts in the same folder, then select `AI_video.mp4.001` "
+                    f"parts in the same folder, then select `{output_basename}.mp4.001` "
                     f"in Total Commander and choose **Files → Combine files**."
                 )
                 logger.info(
@@ -1648,7 +1656,7 @@ class VeniceVideoCog(commands.Cog):
 
                 video_post = None
                 for part_index, part_path in enumerate(split_parts, start=1):
-                    part_filename = f"AI_video.mp4.{part_index:03d}"
+                    part_filename = f"{output_basename}.mp4.{part_index:03d}"
                     part_bytes = file_size(part_path)
                     logger.info(
                         "[VID %s] STAGE=discord_upload_part_begin "
@@ -1698,7 +1706,7 @@ class VeniceVideoCog(commands.Cog):
                         prompt, seconds, model_id, guild_icon_url,
                         note, resolution_override),
                     file_path=upload_path,
-                    filename="AI_video.mp4",
+                    filename=f"{output_basename}.mp4",
                     allowed_mentions=discord.AllowedMentions(
                         users=True, roles=False, everyone=False),
                 )
