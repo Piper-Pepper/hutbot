@@ -346,19 +346,78 @@ class R2VResolutionView(discord.ui.View):
         self.resolution = self.resolution_select.values[0]
         await self._refresh(interaction)
 
-    @discord.ui.button(label="Start rendering", style=discord.ButtonStyle.success, row=3)
+    @discord.ui.button(label="Check price & balance", style=discord.ButtonStyle.success, row=3)
     async def start_rendering(self, interaction, button):
-        logger.info("[R2V] STAGE=thread_settings_start user=%s model=%s resolution=%s images=%d",
-                    interaction.user.id, self.model_key, self.resolution, len(self.image_urls))
+        logger.info("[R2V] STAGE=quote_begin user=%s model=%s resolution=%s duration=%s",
+                    interaction.user.id, self.model_key, self.resolution, self.duration)
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
+            quote = await self.cog._get_r2v_quote(
+                R2V_MODELS[self.model_key]["id"], self.duration,
+                self.resolution, self.aspect_value)
+            balance = await self.cog._get_venice_balance_snapshot()
+            quote_view = R2VCostConfirmView(
+                cog=self.cog, owner_id=self.owner_id, parent_view=self,
+                quote=quote, balance=balance)
+            embed = self.cog._r2v_cost_embed(
+                self.model_key, self.duration, self.resolution, quote, balance)
+            await interaction.followup.send(
+                embed=embed, view=quote_view, ephemeral=True)
+        except Exception as exc:
+            logger.exception("[R2V] STAGE=quote_failed model=%s", self.model_key)
+            await interaction.followup.send(
+                f"❌ Could not calculate the R2V price/balance: {sanitize_error_text(str(exc), 450)}\n"
+                "No render was started.", ephemeral=True)
+
+
+class R2VCostConfirmView(discord.ui.View):
+    def __init__(self, *, cog, owner_id, parent_view, quote, balance):
+        super().__init__(timeout=300)
+        self.cog, self.owner_id, self.parent_view = cog, owner_id, parent_view
+        self.quote, self.balance = float(quote), balance
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This cost confirmation belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm render", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            # Refresh immediately before queueing because the shared account may
+            # have been used by another integration since the quote was shown.
+            latest = await self.cog._get_venice_balance_snapshot()
+            if latest.get("access_permitted") is False:
+                await interaction.followup.send(
+                    "⛔ Venice currently blocks inference with this API key. No render was started.",
+                    ephemeral=True)
+                return
+            if latest.get("known_total_usd") is not None and latest["known_total_usd"] + 1e-9 < self.quote:
+                await interaction.followup.send(
+                    "⛔ The visible balance is now below this quote. No render was started.",
+                    ephemeral=True)
+                return
             await self.cog._process_r2v_submission(
-                interaction, self.model_key, self.prompt, self.aspect_value,
-                self.duration, self.resolution, self.image_urls, self.audio_url,
-                library_images=self.library_images, prepared_images=self.prepared_images)
+                interaction, self.parent_view.model_key, self.parent_view.prompt,
+                self.parent_view.aspect_value, self.parent_view.duration,
+                self.parent_view.resolution, self.parent_view.image_urls,
+                self.parent_view.audio_url,
+                library_images=self.parent_view.library_images,
+                prepared_images=self.parent_view.prepared_images)
         finally:
-            self.prepared_images.clear()
+            self.parent_view.prepared_images.clear()
+            self.parent_view.stop()
             self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction, button):
+        self.parent_view.prepared_images.clear()
+        self.parent_view.stop()
+        self.stop()
+        await interaction.response.send_message("R2V render cancelled. No job was queued.", ephemeral=True)
 
 
 class R2VThreadPromptView(discord.ui.View):
@@ -1147,6 +1206,89 @@ class VeniceVideoCog(commands.Cog):
                 continue
 
         return None, None
+
+    async def _get_r2v_quote(self, model_id: str, duration: int,
+                             resolution: str, aspect_ratio: str) -> float:
+        if not VENICE_API_KEY:
+            raise RuntimeError("VENICE_API_KEY is missing")
+        await self._ensure_session()
+        assert self.session is not None
+        payload = {"model": model_id, "duration": f"{int(duration)}s",
+                   "resolution": resolution}
+        if aspect_ratio:
+            payload["aspect_ratio"] = aspect_ratio
+        url = "https://api.venice.ai/api/v1/video/quote"
+        headers = {"Authorization": f"Bearer {VENICE_API_KEY}",
+                   "Content-Type": "application/json"}
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        async with self.session.post(url, headers=headers, json=payload, timeout=timeout) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"Venice quote failed ({resp.status}): {sanitize_error_text(body, 350)}")
+            data = json.loads(body) if body else {}
+            value = data.get("quote") if isinstance(data, dict) else None
+            if value is None and isinstance(data, dict) and isinstance(data.get("data"), dict):
+                value = data["data"].get("quote")
+            amount = float(value)
+            if amount < 0:
+                raise ValueError("Venice returned a negative quote")
+            return amount
+
+    async def _get_venice_balance_snapshot(self) -> dict[str, Any]:
+        if not VENICE_API_KEY:
+            raise RuntimeError("VENICE_API_KEY is missing")
+        await self._ensure_session()
+        assert self.session is not None
+        url = "https://api.venice.ai/api/v1/api_keys/rate_limits"
+        headers = {"Authorization": f"Bearer {VENICE_API_KEY}"}
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        async with self.session.get(url, headers=headers, timeout=timeout) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"Venice balance failed ({resp.status}): {sanitize_error_text(body, 300)}")
+            payload = json.loads(body) if body else {}
+        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        balances = data.get("balances", {}) if isinstance(data, dict) else {}
+        def number(key):
+            value = balances.get(key)
+            try:
+                return float(value) if value is not None else None
+            except (TypeError, ValueError):
+                return None
+        diem, usd, bundled = number("DIEM"), number("USD"), number("BUNDLED_CREDITS")
+        # DIEM is valued 1:1 with USD for API spend. The endpoint does not
+        # expose every intermediate credit bucket, so this is a known-balance
+        # subtotal, not a guarantee of total account funds.
+        known = sum(v for v in (diem, usd, bundled) if v is not None)
+        return {"diem": diem, "usd": usd, "bundled": bundled,
+                "known_total_usd": known if any(v is not None for v in (diem, usd, bundled)) else None,
+                "access_permitted": data.get("accessPermitted"),
+                "next_epoch": data.get("nextEpochBegins")}
+
+    def _r2v_cost_embed(self, model_key: str, duration: int, resolution: str,
+                        quote: float, balance: dict[str, Any]) -> discord.Embed:
+        spec = R2V_MODELS[model_key]
+        embed = discord.Embed(title="💳 R2V Cost Preview", color=discord.Color.blurple())
+        embed.add_field(name="Render", value=(f"**{spec['label']}**\n{duration}s · {resolution}"), inline=False)
+        embed.add_field(name="Estimated price", value=f"**${quote:.4f} USD**", inline=True)
+        def fmt(value, suffix="USD"):
+            return "not reported" if value is None else f"{value:.4f} {suffix}"
+        embed.add_field(name="Available balance", value=(
+            f"DIEM: {fmt(balance['diem'], 'DIEM')}\n"
+            f"USD: {fmt(balance['usd'])}\n"
+            f"Bundled: {fmt(balance['bundled'])}"), inline=True)
+        total = balance.get("known_total_usd")
+        if total is None:
+            remainder = "Unknown: Venice did not report all balances."
+        else:
+            remainder = f"Approx. **${total - quote:.4f} USD**" if total >= quote else f"Insufficient visible balance by **${quote-total:.4f} USD**"
+        embed.add_field(name="Projected balance after render", value=remainder, inline=False)
+        permitted = balance.get("access_permitted")
+        embed.add_field(name="API access", value=(
+            "✅ Currently permitted" if permitted is True else
+            "⛔ Currently blocked" if permitted is False else "⚠️ Not reported"), inline=False)
+        embed.set_footer(text="Quote is live; balance is a snapshot. Other API users may spend between preview and confirmation. Earned-credit buckets may not be included in the subtotal.")
+        return embed
 
     # ---------- provider: queue ----------
     async def _queue_render(
