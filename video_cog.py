@@ -44,6 +44,7 @@ from venice_shared import (
     VENICE_VIDEO_R2V_MODEL_WAN3,
     VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
     VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME,
+    VENICE_VIDEO_R2V_MODEL_HAPPYWAN_REFERENCE,
     T2VStarterView,
     build_generation_success_text,
     build_progress_embed,
@@ -112,6 +113,7 @@ SEEDANCE_25_FLASH_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH
 WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
 WAN_3_PRO_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3_PRO
 HAPPYWAN_PRIME_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME
+HAPPYWAN_REFERENCE_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_HAPPYWAN_REFERENCE
 R2V_MODELS = {
     "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
     "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
@@ -121,6 +123,7 @@ R2V_MODELS = {
     "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
     "wan3pro": R2V_MODEL_PROFILES[WAN_3_PRO_R2V_MODEL],
     "happywan_prime": R2V_MODEL_PROFILES[HAPPYWAN_PRIME_R2V_MODEL],
+    "happywan_reference": R2V_MODEL_PROFILES[HAPPYWAN_REFERENCE_R2V_MODEL],
 }
 R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
@@ -131,6 +134,7 @@ R2V_MODEL_CHOICES = [
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
     app_commands.Choice(name="WAN 3.0 Pro Reference", value="wan3pro"),
     app_commands.Choice(name="HappyWan Prime Reference", value="happywan_prime"),
+    app_commands.Choice(name="HappyWan Reference", value="happywan_reference"),
 ]
 # Per-model reference image limits. Audio is a separate optional upload
 # and is limited to exactly one file by its FileUpload component and validation.
@@ -145,6 +149,7 @@ R2V_IMAGE_LIMITS = {
     "wan3": 20,
     "wan3pro": 20,
     "happywan_prime": 25,
+    "happywan_reference": 25,
 }
 
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
