@@ -1210,35 +1210,15 @@ class ResolutionSelectView(OwnerLockedView):
                 interaction.guild.id, interaction.user.id, image_limit
             )
 
-            # Animate buttons only make sense with video access. Without the
-            # Tier-1 role every click would just return a lock message, so we
-            # show a one-line hint instead of dead buttons.
-            can_animate = has_video_access(member)
-            if can_animate:
-                await send_ephemeral(
-                    interaction,
-                    content=build_generation_success_text(
-                        quota_now,
-                        kind="image",
-                        extra="🎬 Animate this image with the buttons below.",
-                    ),
-                    view=AnimateEphemeralView(
-                        owner_id=interaction.user.id,
-                        source_channel_id=interaction.channel.id,
-                        source_message_id=posted.id,
-                        prompt_text=prompt_text,
-                        ratio=ratio,
-                    ),
-                )
-            else:
-                await send_ephemeral(
-                    interaction,
-                    content=build_generation_success_text(
-                        quota_now,
-                        kind="image",
-                        extra=f"🎬 Animation needs <@&{VIDEO_MIN_ROLE_ID}>.",
-                    ),
-                )
+            # Image-to-video shortcut is temporarily disabled.
+            # Keep the normal image success/quota confirmation unchanged.
+            await send_ephemeral(
+                interaction,
+                content=build_generation_success_text(
+                    quota_now,
+                    kind="image",
+                ),
+            )
 
         finally:
             # Safety net if any code path skipped the explicit delete above.
