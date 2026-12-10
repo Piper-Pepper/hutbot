@@ -43,6 +43,7 @@ from venice_shared import (
     VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH,
     VENICE_VIDEO_R2V_MODEL_WAN3,
     VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
+    VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME,
     T2VStarterView,
     build_generation_success_text,
     build_progress_embed,
@@ -110,6 +111,7 @@ SEEDANCE_2_FAST_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_FAST
 SEEDANCE_25_FLASH_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_SEEDANCE_25_FLASH
 WAN_3_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3
 WAN_3_PRO_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_WAN3_PRO
+HAPPYWAN_PRIME_R2V_MODEL = VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME
 R2V_MODELS = {
     "minimax": R2V_MODEL_PROFILES[MINIMAX_H3_CHILI_R2V_MODEL],
     "seedance": R2V_MODEL_PROFILES[SEEDANCE_2_R2V_MODEL],
@@ -118,6 +120,7 @@ R2V_MODELS = {
     "seedance_25_flash": R2V_MODEL_PROFILES[SEEDANCE_25_FLASH_R2V_MODEL],
     "wan3": R2V_MODEL_PROFILES[WAN_3_R2V_MODEL],
     "wan3pro": R2V_MODEL_PROFILES[WAN_3_PRO_R2V_MODEL],
+    "happywan_prime": R2V_MODEL_PROFILES[HAPPYWAN_PRIME_R2V_MODEL],
 }
 R2V_MODEL_CHOICES = [
     app_commands.Choice(name="MiniMax H3 Chili", value="minimax"),
@@ -127,6 +130,7 @@ R2V_MODEL_CHOICES = [
     app_commands.Choice(name="Seedance 2.5 Flash R2V", value="seedance_25_flash"),
     app_commands.Choice(name="WAN 3.0 Reference", value="wan3"),
     app_commands.Choice(name="WAN 3.0 Pro Reference", value="wan3pro"),
+    app_commands.Choice(name="HappyWan Prime Reference", value="happywan_prime"),
 ]
 # Per-model reference image limits. Audio is a separate optional upload
 # and is limited to exactly one file by its FileUpload component and validation.
@@ -140,6 +144,7 @@ R2V_IMAGE_LIMITS = {
     "seedance_25_flash": 10,
     "wan3": 20,
     "wan3pro": 20,
+    "happywan_prime": 25,
 }
 
 VIDEO_QUOTA_FILE = os.getenv("VIDEO_QUOTA_FILE", "goonhut_video_quota.json")
@@ -283,7 +288,7 @@ class R2VResolutionView(discord.ui.View):
             placeholder="Clip duration", min_values=1, max_values=1,
             options=[discord.SelectOption(
                 label=f"{d} seconds", value=str(d), default=d == self.duration)
-                for d in spec["durations"]])
+                for d in spec.get("duration_choices", spec["durations"])])
         self.duration_select.callback = self._select_duration
         self.add_item(self.duration_select)
 
@@ -2399,7 +2404,8 @@ class VeniceVideoCog(commands.Cog):
             resolutions = "/".join(profile["resolutions"])
             lines.append(f"• `{model_id}` → {profile['label']}\n"
                          f"  {resolutions} • {durations} • AR: {ratios}"
-                         f" • audio input: {'yes' if profile['audio'] else 'no'}")
+                         f" • audio input: {'yes' if profile['audio'] else 'no'}"
+                         f" • native audio output: {'yes' if profile.get('audio_output') else 'no'}")
 
         channel_info = (f"<#{TEXT_VIDEO_CHANNEL_ID}>" if TEXT_VIDEO_CHANNEL_ID > 0
                         else "`not configured`")

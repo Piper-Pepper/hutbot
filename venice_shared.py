@@ -1991,6 +1991,8 @@ VENICE_VIDEO_R2V_MODEL_WAN3 = env_str(
     "VENICE_VIDEO_R2V_MODEL_WAN3", "wan-3-0-reference-to-video")
 VENICE_VIDEO_R2V_MODEL_WAN3_PRO = env_str(
     "VENICE_VIDEO_R2V_MODEL_WAN3_PRO", "wan-3-0-pro-reference-to-video")
+VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME = env_str(
+    "VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME", "happywan-prime-reference-to-video")
 
 # Backwards-compatible aliases for older imports.
 VENICE_VIDEO_I2V_MODEL_ENHANCED = VENICE_VIDEO_I2V_MODEL_WAN3
@@ -2226,6 +2228,35 @@ R2V_MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "max_aspect_ratio": None,
         "est_seconds_per_second": 40,
         "uncensored": True,
+    },
+    VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME: {
+        "id": VENICE_VIDEO_R2V_MODEL_HAPPYWAN_PRIME,
+        "label": "HappyWan Prime Reference",
+        "button_label": "HappyWan Prime Reference",
+        "model_type": "image-to-video",
+        "description": "Reference-image video generation up to 45 seconds with native audio.",
+        "resolution": "720p",
+        "default_resolution": "720p",
+        "resolutions": ["1080p", "720p", "480p"],
+        "durations": list(range(2, 46)),
+        # Discord Select components allow at most 25 options. Offer practical
+        # presets while accepting every provider-supported duration internally.
+        "duration_choices": [2, 5, 10, 15, 20, 25, 30, 35, 40, 45],
+        "aspects": ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "aspect_ratios": ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+        "default_aspect": "adaptive",
+        "prompt_limit": 25000,
+        "audio": False,
+        "audio_input": False,
+        "audio_output": True,
+        "audio_configurable": True,
+        "per_reference_audio": False,
+        "video_input": False,
+        "min_short_side": 240,
+        "min_aspect_ratio": 0.125,
+        "max_aspect_ratio": 8.0,
+        "est_seconds_per_second": 45,
+        "uncensored": False,
     },
     VENICE_VIDEO_R2V_MODEL_WAN3_PRO: {
         "id": VENICE_VIDEO_R2V_MODEL_WAN3_PRO,
