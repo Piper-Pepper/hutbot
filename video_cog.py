@@ -2439,6 +2439,127 @@ class VeniceVideoCog(commands.Cog):
                              f"• poll {poll:.1f}s")
         await ctx.send("\n".join(lines)[:1950])
 
+    @app_commands.command(
+        name="venice_balance",
+        description="Show Venice API balances and current spending permission.",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def venice_balance(self, interaction: discord.Interaction):
+        """Show Venice API balances and whether this API key may currently spend."""
+        if not VENICE_API_KEY:
+            await interaction.response.send_message(
+                "❌ `VENICE_API_KEY` is not configured.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self._ensure_session()
+        assert self.session is not None
+
+        url = "https://api.venice.ai/api/v1/api_keys/rate_limits"
+        headers = {"Authorization": f"Bearer {VENICE_API_KEY}"}
+        timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_read=20)
+
+        try:
+            async with self.session.get(url, headers=headers, timeout=timeout) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    try:
+                        error_data = json.loads(body) if body else {}
+                    except Exception:
+                        error_data = {}
+                    detail = sanitize_error_text(
+                        str(error_data.get("error") or body or "No response body."), 500)
+                    if resp.status == 401:
+                        message = (
+                            "❌ Venice rejected the API key (401). Check that "
+                            "`VENICE_API_KEY` is valid."
+                        )
+                    elif resp.status == 403:
+                        message = (
+                            "❌ Venice denied this request (403). Check the API key's "
+                            "IP restrictions or permissions."
+                        )
+                    else:
+                        message = f"❌ Venice balance request failed ({resp.status}): {detail}"
+                    await interaction.followup.send(message, ephemeral=True)
+                    return
+                try:
+                    payload = json.loads(body) if body else {}
+                except Exception:
+                    await interaction.followup.send(
+                        "❌ Venice returned invalid JSON for the balance request.",
+                        ephemeral=True,
+                    )
+                    return
+        except asyncio.TimeoutError:
+            await interaction.followup.send(
+                "❌ Venice balance request timed out.", ephemeral=True
+            )
+            return
+        except Exception as exc:
+            logger.exception("[VENICE_BALANCE] request failed")
+            await interaction.followup.send(
+                f"❌ Could not contact Venice: {sanitize_error_text(str(exc), 300)}",
+                ephemeral=True,
+            )
+            return
+
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        balances = data.get("balances") if isinstance(data.get("balances"), dict) else {}
+
+        def money(value):
+            if value is None:
+                return "not reported"
+            try:
+                return f"${float(value):,.2f}"
+            except (TypeError, ValueError):
+                return str(value)
+
+        def amount(value):
+            if value is None:
+                return "not reported"
+            try:
+                return f"{float(value):,.3f}"
+            except (TypeError, ValueError):
+                return str(value)
+
+        permitted = data.get("accessPermitted")
+        status_text = (
+            "✅ Spending currently permitted" if permitted is True
+            else "⛔ Spending currently blocked" if permitted is False
+            else "⚠️ Permission status not reported"
+        )
+        tier = data.get("apiTier") or {}
+        tier_name = tier.get("id", "unknown") if isinstance(tier, dict) else str(tier)
+        next_epoch = data.get("nextEpochBegins")
+
+        lines = [
+            "💳 **Venice API Balance**",
+            status_text,
+            "",
+            f"**USD:** {money(balances.get('USD'))}",
+            f"**DIEM:** {amount(balances.get('DIEM'))}",
+            f"**Bundled credits:** {money(balances.get('BUNDLED_CREDITS'))}",
+            f"**API tier:** {tier_name}",
+        ]
+        if next_epoch:
+            lines.append(f"**Next epoch:** {discord.utils.escape_markdown(str(next_epoch))}")
+        lines += [
+            "",
+            "This shows the balances visible to the current API key.",
+            "It does **not** show the key's configured USD spending cap.",
+        ]
+        if permitted is False:
+            lines.append(
+                "⚠️ Venice currently blocks inference with this key. "
+                "A per-key spend limit may be exhausted even when account funds remain."
+            )
+
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
     @commands.command(name="video_test_model")
     @commands.has_permissions(administrator=True)
     async def video_test_model(self, ctx: commands.Context):
