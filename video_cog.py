@@ -1400,24 +1400,52 @@ class VeniceVideoCog(commands.Cog):
         spec = R2V_MODELS[model_key]
         embed = discord.Embed(title="💳 R2V Cost Preview", color=discord.Color.blurple())
         embed.add_field(name="Render", value=(f"**{spec['label']}**\n{duration}s · {resolution}"), inline=False)
-        embed.add_field(name="Estimated price", value=f"**${quote:.4f} USD**", inline=True)
+
+        # Venice quotes video jobs in USD. DIEM provides $1 of API allowance
+        # per DIEM, so the quote has the same numeric DIEM-equivalent value.
+        # The actual debit currency still follows Venice's bucket-selection rules.
+        embed.add_field(
+            name="Estimated cost",
+            value=f"**{quote:.4f} DIEM**\n≈ ${quote:.4f} USD",
+            inline=True)
+
         def fmt(value, suffix="USD"):
             return "not reported" if value is None else f"{value:.4f} {suffix}"
+
+        diem = balance.get("diem")
+        usd = balance.get("usd")
+        bundled = balance.get("bundled")
         embed.add_field(name="Available balance", value=(
-            f"DIEM: {fmt(balance['diem'], 'DIEM')}\n"
-            f"USD: {fmt(balance['usd'])}\n"
-            f"Bundled: {fmt(balance['bundled'])}"), inline=True)
+            f"**DIEM: {fmt(diem, 'DIEM')}**\n"
+            f"USD: {fmt(usd)}\n"
+            f"Bundled: {fmt(bundled)}"), inline=True)
+
+        if diem is None:
+            diem_projection = "DIEM balance not reported."
+        elif diem + 1e-9 >= quote:
+            diem_projection = f"Approx. **{diem - quote:.4f} DIEM** remaining, if DIEM is the bucket charged."
+        else:
+            diem_projection = (
+                f"DIEM alone is short by **{quote - diem:.4f} DIEM**.\n"
+                "Another credit bucket may cover the full quote; Venice does not split a queued-job charge across buckets.")
+
         total = balance.get("known_total_usd")
         if total is None:
-            remainder = "Unknown: Venice did not report all balances."
+            overall_projection = "Other available credit totals are unknown."
+        elif total + 1e-9 < quote:
+            overall_projection = f"Visible balances are short by **{quote - total:.4f} USD-equivalent**."
         else:
-            remainder = f"Approx. **${total - quote:.4f} USD**" if total >= quote else f"Insufficient visible balance by **${quote-total:.4f} USD**"
-        embed.add_field(name="Projected balance after render", value=remainder, inline=False)
+            overall_projection = "Visible balance total covers the quote, subject to Venice's per-bucket charging rules."
+
+        embed.add_field(
+            name="Projected balance after render",
+            value=f"{diem_projection}\n{overall_projection}",
+            inline=False)
         permitted = balance.get("access_permitted")
         embed.add_field(name="API access", value=(
             "✅ Currently permitted" if permitted is True else
             "⛔ Currently blocked" if permitted is False else "⚠️ Not reported"), inline=False)
-        embed.set_footer(text="Quote is live; balance is a snapshot. Other API users may spend between preview and confirmation. Earned-credit buckets may not be included in the subtotal.")
+        embed.set_footer(text="Live USD quote shown as its DIEM-equivalent ($1 = 1 DIEM). Actual debit currency follows Venice's bucket rules. Balance is a snapshot; other API users may spend between preview and confirmation.")
         return embed
 
     # ---------- provider: queue ----------
