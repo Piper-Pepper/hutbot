@@ -422,11 +422,13 @@ class R2VCostConfirmView(discord.ui.View):
 
 class R2VThreadPromptView(discord.ui.View):
     """Collect a prompt as a normal thread message, keeping reference thumbnails visible."""
-    def __init__(self, *, cog, owner_id, model_key, selected_images, cache_token, thread):
+    def __init__(self, *, cog, owner_id, model_key, selected_images, cache_token,
+                 thread, prompt_after_id):
         super().__init__(timeout=900)
         self.cog, self.owner_id, self.model_key = cog, owner_id, model_key
         self.selected_images = list(selected_images)
         self.cache_token, self.thread = cache_token, thread
+        self.prompt_after_id = int(prompt_after_id)
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id:
@@ -447,7 +449,12 @@ class R2VThreadPromptView(discord.ui.View):
             return
 
         prompt_message = None
-        async for message in self.thread.history(limit=30, oldest_first=False):
+        # Only inspect messages written after this particular setup post. This
+        # prevents two active R2V sessions in the same reused thread from
+        # accidentally consuming each other's prompts.
+        async for message in self.thread.history(
+                after=discord.Object(id=self.prompt_after_id),
+                limit=30, oldest_first=False):
             if message.author.id == self.owner_id and not message.author.bot:
                 prompt_message = message
                 break
@@ -567,15 +574,16 @@ class R2VPreparedPreviewView(discord.ui.View):
                 ephemeral=True)
             return
 
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "❌ R2V workspaces are only available inside a server.", ephemeral=True)
+            return
+
         await interaction.response.defer(ephemeral=True, thinking=True)
         thread = None
         try:
-            thread = await parent.create_thread(
-                name=f"r2v-{interaction.user.display_name[:35]}",
-                type=discord.ChannelType.private_thread,
-                invitable=False,
-                reason="Private R2V prompt workspace")
-            await thread.add_user(interaction.user)
+            thread = await self.cog._get_or_create_r2v_workspace_thread(
+                guild=interaction.guild, user=interaction.user, parent=parent)
 
             embeds = []
             for index, item in enumerate(self.selected_images, 1):
@@ -588,11 +596,7 @@ class R2VPreparedPreviewView(discord.ui.View):
                     embed.set_thumbnail(url=source_url)
                 embeds.append(embed)
 
-            prompt_view = R2VThreadPromptView(
-                cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
-                selected_images=self.selected_images, cache_token=self.cache_token,
-                thread=thread)
-            await thread.send(
+            setup_message = await thread.send(
                 content=(
                     f"## 🎬 {R2V_MODELS[self.model_key]['label']} · Prompt workspace\n"
                     "The numbered thumbnails are your references. Use `@Image1`, `@Image2`, etc. "
@@ -602,18 +606,20 @@ class R2VPreparedPreviewView(discord.ui.View):
                     "(MP3/WAV direct link).\n"
                     "When you're ready, press **Use latest prompt message**."
                 ),
-                embeds=embeds, view=prompt_view)
+                embeds=embeds)
+            prompt_view = R2VThreadPromptView(
+                cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
+                selected_images=self.selected_images, cache_token=self.cache_token,
+                thread=thread, prompt_after_id=setup_message.id)
+            await setup_message.edit(view=prompt_view)
             await interaction.followup.send(
                 f"✅ Your private R2V workspace is ready: {thread.mention}",
                 ephemeral=True)
             self.stop()
         except Exception as exc:
             logger.exception("[R2V] STAGE=private_thread_create_failed user=%s", self.owner_id)
-            if thread is not None:
-                with contextlib.suppress(Exception):
-                    await thread.delete(reason="R2V workspace setup failed")
             await interaction.followup.send(
-                "❌ Could not create the private R2V thread. Check that the bot has "
+                "❌ Could not open or post to your private R2V workspace. Check that the bot has "
                 "`Create Private Threads`, `Send Messages in Threads` and `Manage Threads` "
                 f"permissions. Details: {sanitize_error_text(str(exc), 250)}",
                 ephemeral=True)
@@ -916,7 +922,63 @@ class VeniceVideoCog(commands.Cog):
         # Short-lived, process-memory cache only. Canonical library entries remain URL-based.
         self._r2v_prepared_sessions: dict[str, dict[str, Any]] = {}
         self._r2v_prepared_session_ttl = 15 * 60
+        self._r2v_thread_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._starter_ready = False
+
+    async def _get_or_create_r2v_workspace_thread(self, *, guild, user, parent):
+        """Return this user's persistent private R2V workspace in the guild."""
+        key = (int(guild.id), int(user.id))
+        lock = self._r2v_thread_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            thread_id = await self.r2v_projects.get_workspace_thread_id(*key)
+            thread = None
+            if thread_id:
+                try:
+                    candidate = self.bot.get_channel(thread_id)
+                    if candidate is None:
+                        candidate = await self.bot.fetch_channel(thread_id)
+                    if (isinstance(candidate, discord.Thread)
+                            and candidate.guild.id == guild.id
+                            and candidate.type == discord.ChannelType.private_thread):
+                        thread = candidate
+                        if thread.locked:
+                            await thread.edit(archived=False, locked=False,
+                                              reason="Reopen user's R2V workspace")
+                        elif thread.archived:
+                            await thread.edit(archived=False,
+                                              reason="Reopen user's R2V workspace")
+                        # PUT thread-members is idempotent and ensures access if
+                        # membership was removed or the bot cache is incomplete.
+                        await thread.add_user(user)
+                    else:
+                        thread = None
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    logger.info("[R2V] Stored workspace unavailable; recreating | guild=%s user=%s thread=%s",
+                                guild.id, user.id, thread_id)
+                    thread = None
+                except Exception:
+                    logger.exception("[R2V] Could not reopen stored workspace | guild=%s user=%s",
+                                     guild.id, user.id)
+                    thread = None
+
+                if thread is None:
+                    await self.r2v_projects.delete_workspace_thread_id(*key)
+
+            if thread is None:
+                thread = await parent.create_thread(
+                    name=f"r2v-{user.display_name[:35]}",
+                    type=discord.ChannelType.private_thread,
+                    invitable=False,
+                    reason="Create persistent private R2V prompt workspace")
+                try:
+                    await thread.add_user(user)
+                    await self.r2v_projects.set_workspace_thread_id(*key, thread.id)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        await thread.delete(reason="R2V workspace setup failed")
+                    raise
+
+            return thread
 
     # ---------- lifecycle ----------
     async def _ensure_session(self):

@@ -803,6 +803,15 @@ class R2VProjectStore:
                     UNIQUE(guild_id, user_id, name COLLATE NOCASE)
                 );
 
+                CREATE TABLE IF NOT EXISTS r2v_workspace_threads (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    thread_id INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(guild_id, user_id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_r2v_library_owner
                     ON r2v_image_library(guild_id, user_id, image_id DESC);
 
@@ -834,6 +843,52 @@ class R2VProjectStore:
             if not self._initialized:
                 await asyncio.to_thread(self._initialize_sync)
                 self._initialized = True
+
+    def _get_workspace_thread_id_sync(self, guild_id: int, user_id: int) -> Optional[int]:
+        with self._database() as db:
+            row = db.execute(
+                "SELECT thread_id FROM r2v_workspace_threads WHERE guild_id=? AND user_id=?",
+                (int(guild_id), int(user_id)),
+            ).fetchone()
+            return int(row["thread_id"]) if row else None
+
+    async def get_workspace_thread_id(self, guild_id: int, user_id: int) -> Optional[int]:
+        await self.initialize()
+        async with self.lock:
+            return await asyncio.to_thread(
+                self._get_workspace_thread_id_sync, guild_id, user_id)
+
+    def _set_workspace_thread_id_sync(self, guild_id: int, user_id: int, thread_id: int) -> None:
+        import time as _time
+        now = _time.time()
+        with self._database() as db:
+            db.execute(
+                """INSERT INTO r2v_workspace_threads
+                   (guild_id, user_id, thread_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                       thread_id=excluded.thread_id, updated_at=excluded.updated_at""",
+                (int(guild_id), int(user_id), int(thread_id), now, now),
+            )
+
+    async def set_workspace_thread_id(self, guild_id: int, user_id: int, thread_id: int) -> None:
+        await self.initialize()
+        async with self.lock:
+            await asyncio.to_thread(
+                self._set_workspace_thread_id_sync, guild_id, user_id, thread_id)
+
+    def _delete_workspace_thread_id_sync(self, guild_id: int, user_id: int) -> None:
+        with self._database() as db:
+            db.execute(
+                "DELETE FROM r2v_workspace_threads WHERE guild_id=? AND user_id=?",
+                (int(guild_id), int(user_id)),
+            )
+
+    async def delete_workspace_thread_id(self, guild_id: int, user_id: int) -> None:
+        await self.initialize()
+        async with self.lock:
+            await asyncio.to_thread(
+                self._delete_workspace_thread_id_sync, guild_id, user_id)
 
     def _create_project_sync(self, values: dict[str, Any]) -> str:
         import time as _time
