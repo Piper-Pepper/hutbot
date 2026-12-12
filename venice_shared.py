@@ -2251,6 +2251,10 @@ R2V_MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "default_resolution": "720p",
         "resolutions": ["720p", "480p"],
         "durations": list(range(4, 31)),
+        # Discord Select menus allow at most 25 options. Keep the full
+        # provider-supported duration range for validation/API use, but expose
+        # 25 presets in the UI, including the 30-second maximum.
+        "duration_choices": list(range(4, 27)) + [28, 30],
         "aspects": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
         "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
         "default_aspect": "16:9",
