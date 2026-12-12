@@ -8,6 +8,7 @@ import socket
 import io
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -140,6 +141,29 @@ R2V_MODEL_CHOICES = [
 # and is limited to exactly one file by its FileUpload component and validation.
 # Maximum reference images selectable per R2V render.
 # Discord's multi-select supports up to 25 values per component.
+# Reference-to-image uses Venice's image-edit model variants. The live
+# /models?type=inpaint catalog is queried at runtime for each model's limits.
+R2I_MODELS = {
+    "krea3": {
+        "label": "Krea 3",
+        "edit_model_id": "krea-3-edit",
+    },
+    "gpt26_sunburst": {
+        "label": "GPT Image 2.6 Sunburst",
+        "edit_model_id": "gpt-image-2-6-sunburst-edit",
+    },
+    "qwen3_pro": {
+        "label": "Qwen Image 3 Pro",
+        "edit_model_id": "qwen-image-3-pro-edit",
+    },
+}
+R2I_MODEL_CHOICES = [
+    app_commands.Choice(name="Krea 3", value="krea3"),
+    app_commands.Choice(name="GPT Image 2.6 Sunburst", value="gpt26_sunburst"),
+    app_commands.Choice(name="Qwen Image 3 Pro", value="qwen3_pro"),
+]
+R2I_MAX_REFERENCES = 5
+
 R2V_IMAGE_LIMITS = {
     "minimax": 20,
     "seedance": 20,
@@ -972,6 +996,163 @@ class R2VLibraryManageView(discord.ui.View):
     async def _next(self,interaction):
         self.page+=1; self.selected_id=None; self._build()
         await interaction.response.edit_message(content="R2V image library",embed=None,view=self)
+
+class R2IPromptModal(discord.ui.Modal):
+    """Collect the R2I prompt after the user has selected library references."""
+
+    def __init__(self, *, cog, model_key, profile, selected_images):
+        super().__init__(title=f"R2I · {R2I_MODELS[model_key]['label']}"[:45], timeout=300)
+        self.cog = cog
+        self.model_key = model_key
+        self.profile = dict(profile)
+        self.selected_images = list(selected_images)
+        self.prompt_input = discord.ui.TextInput(
+            label="Describe the image you want",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=min(4000, int(profile.get("prompt_limit") or 4000)),
+            placeholder="Describe the composition, style, subjects and changes…",
+        )
+        self.add_item(self.prompt_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog._process_r2i_submission(
+            interaction=interaction,
+            model_key=self.model_key,
+            profile=self.profile,
+            prompt=str(self.prompt_input.value or ""),
+            selected_images=self.selected_images,
+        )
+
+
+class R2IImageSelectionView(discord.ui.View):
+    """Select up to five images from the existing personal R2V image library."""
+
+    def __init__(self, *, cog, owner_id, guild_id, model_key, profile, images, page=0):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.owner_id = int(owner_id)
+        self.guild_id = int(guild_id)
+        self.model_key = model_key
+        self.profile = dict(profile)
+        self.images = list(images)
+        self.page = max(0, min(int(page), max(0, (len(self.images) - 1) // 25)))
+        self.max_images = min(R2I_MAX_REFERENCES, int(profile.get("max_input_images") or 1))
+        self.selected_ids: set[int] = set()
+        self._build()
+
+    def _ordered(self):
+        return [
+            item for item in self.images
+            if int(item["image_id"]) in self.selected_ids
+        ]
+
+    def _summary(self):
+        ordered = self._ordered()
+        rows = [
+            f"**{index}.** {discord.utils.escape_markdown(str(item.get('name') or 'Reference'))}"
+            for index, item in enumerate(ordered, 1)
+        ]
+        return (
+            f"**{R2I_MODELS[self.model_key]['label']} · Reference images**\n"
+            f"Select 1–{self.max_images} images. The first listed image defines the base composition.\n\n"
+            + ("\n".join(rows) if rows else "No images selected yet.")
+        )
+
+    def _build(self):
+        self.clear_items()
+        page_items = self.images[self.page * 25:(self.page + 1) * 25]
+        if page_items:
+            select = discord.ui.Select(
+                placeholder=f"Select up to {self.max_images} references",
+                min_values=0,
+                max_values=min(self.max_images, len(page_items)),
+                options=[
+                    discord.SelectOption(
+                        label=str(item.get("name") or "Reference")[:100],
+                        value=str(item["image_id"]),
+                        default=int(item["image_id"]) in self.selected_ids,
+                    )
+                    for item in page_items
+                ],
+            )
+            select.callback = self._select
+            self.add_item(select)
+
+        if self.page > 0:
+            button = discord.ui.Button(label="Previous", style=discord.ButtonStyle.secondary)
+            button.callback = self._previous
+            self.add_item(button)
+
+        if (self.page + 1) * 25 < len(self.images):
+            button = discord.ui.Button(label="Next", style=discord.ButtonStyle.secondary)
+            button.callback = self._next
+            self.add_item(button)
+
+        confirm = discord.ui.Button(
+            label=f"Use {len(self.selected_ids)} selected",
+            style=discord.ButtonStyle.success,
+            disabled=not self.selected_ids or len(self.selected_ids) > self.max_images,
+        )
+        confirm.callback = self._confirm
+        self.add_item(confirm)
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This R2I selection belongs to another user.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _select(self, interaction: discord.Interaction):
+        page_ids = {
+            int(item["image_id"])
+            for item in self.images[self.page * 25:(self.page + 1) * 25]
+        }
+        previous = set(self.selected_ids)
+        self.selected_ids.difference_update(page_ids)
+        self.selected_ids.update(int(value) for value in interaction.data.get("values", []))
+        if len(self.selected_ids) > self.max_images:
+            self.selected_ids = previous
+            self._build()
+            await interaction.response.send_message(
+                f"This model accepts up to {self.max_images} reference images.",
+                ephemeral=True,
+            )
+            return
+        self._build()
+        await interaction.response.edit_message(content=self._summary(), view=self)
+
+    async def _confirm(self, interaction: discord.Interaction):
+        selected = self._ordered()
+        if not selected or len(selected) > self.max_images:
+            await interaction.response.send_message(
+                "Select a valid number of reference images first.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            R2IPromptModal(
+                cog=self.cog,
+                model_key=self.model_key,
+                profile=self.profile,
+                selected_images=selected,
+            )
+        )
+        self.stop()
+
+    async def _previous(self, interaction: discord.Interaction):
+        self.page -= 1
+        self._build()
+        await interaction.response.edit_message(content=self._summary(), view=self)
+
+    async def _next(self, interaction: discord.Interaction):
+        self.page += 1
+        self._build()
+        await interaction.response.edit_message(content=self._summary(), view=self)
+
+
 # ============ COG ============
 class VeniceVideoCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -2294,6 +2475,371 @@ class VeniceVideoCog(commands.Cog):
             return normalized
         except Exception as exc:
             raise ValueError(f"Reference image is incomplete, corrupted or unsupported: {exc}") from exc
+
+
+    # ---------- reference-to-image ----------
+    async def _get_r2i_model_profile(self, model_key: str) -> dict[str, Any]:
+        """Resolve the selected edit model against Venice's live inpaint catalog."""
+        if model_key not in R2I_MODELS:
+            raise ValueError("Unknown R2I model selection.")
+        if not VENICE_API_KEY:
+            raise RuntimeError("VENICE_API_KEY is missing.")
+
+        await self._ensure_session()
+        assert self.session is not None
+        url = "https://api.venice.ai/api/v1/models?type=inpaint"
+        headers = {"Authorization": f"Bearer {VENICE_API_KEY}"}
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        async with self.session.get(url, headers=headers, timeout=timeout) as response:
+            body = await response.text()
+            if response.status != 200:
+                raise RuntimeError(
+                    f"Venice model catalog failed ({response.status}): "
+                    f"{sanitize_error_text(body, 300)}"
+                )
+            try:
+                payload = json.loads(body) if body else {}
+            except Exception as exc:
+                raise RuntimeError("Venice returned invalid JSON for its image-edit model catalog.") from exc
+
+        entries = payload.get("data", []) if isinstance(payload, dict) else []
+        if isinstance(entries, dict):
+            entries = entries.get("data", []) or entries.get("models", [])
+        if not isinstance(entries, list):
+            raise RuntimeError("Venice returned an unexpected image-edit model catalog.")
+
+        wanted_id = R2I_MODELS[model_key]["edit_model_id"]
+        entry = next(
+            (item for item in entries if isinstance(item, dict) and item.get("id") == wanted_id),
+            None,
+        )
+        if entry is None:
+            raise RuntimeError(
+                f"Venice does not currently list the required edit model `{wanted_id}`."
+            )
+
+        model_spec = entry.get("model_spec") or entry.get("modelSpec") or {}
+        if not isinstance(model_spec, dict):
+            model_spec = {}
+        constraints = model_spec.get("constraints") or entry.get("constraints") or {}
+        if not isinstance(constraints, dict):
+            constraints = {}
+
+        def values(*keys):
+            for key in keys:
+                value = constraints.get(key)
+                if value is None:
+                    value = model_spec.get(key)
+                if value is None:
+                    value = entry.get(key)
+                if isinstance(value, list):
+                    return [str(item) for item in value]
+            return []
+
+        combine_images = constraints.get(
+            "combineImages", model_spec.get("combineImages", entry.get("combineImages", True))
+        )
+        max_input_images = constraints.get(
+            "maxInputImages", model_spec.get("maxInputImages", entry.get("maxInputImages"))
+        )
+        if combine_images is False:
+            max_input_images = 1
+        elif max_input_images is None:
+            max_input_images = 3
+        try:
+            max_input_images = max(1, int(max_input_images))
+        except (TypeError, ValueError):
+            max_input_images = 1
+
+        prompt_limit = (
+            constraints.get("promptCharacterLimit")
+            or model_spec.get("promptCharacterLimit")
+            or entry.get("promptCharacterLimit")
+            or 10000
+        )
+        try:
+            prompt_limit = max(1, int(prompt_limit))
+        except (TypeError, ValueError):
+            prompt_limit = 10000
+
+        return {
+            "id": wanted_id,
+            "label": R2I_MODELS[model_key]["label"],
+            "aspect_ratios": values("aspectRatios", "aspect_ratios"),
+            "resolutions": values("resolutions"),
+            "qualities": values("qualities"),
+            "default_resolution": (
+                constraints.get("defaultResolution")
+                or model_spec.get("defaultResolution")
+                or entry.get("defaultResolution")
+            ),
+            "default_quality": (
+                constraints.get("defaultQuality")
+                or model_spec.get("defaultQuality")
+                or entry.get("defaultQuality")
+            ),
+            "max_input_images": max_input_images,
+            "prompt_limit": prompt_limit,
+            "combine_images": bool(combine_images),
+        }
+
+    @staticmethod
+    def _r2i_choose_resolution(profile: dict[str, Any], dimensions: Optional[tuple[int, int]]) -> Optional[str]:
+        supported = [value.upper() for value in profile.get("resolutions", [])]
+        supported = [value for value in supported if value in {"1K", "2K", "4K"}]
+        if not supported:
+            return None
+        if dimensions:
+            longest = max(dimensions)
+            desired = "1K" if longest <= 1536 else "2K" if longest <= 3072 else "4K"
+        else:
+            desired = str(profile.get("default_resolution") or "1K").upper()
+        rank = {"1K": 1, "2K": 2, "4K": 3}
+        supported = sorted(set(supported), key=lambda item: rank[item])
+        target_rank = rank.get(desired, 1)
+        candidates = [value for value in supported if rank[value] >= target_rank]
+        return candidates[0] if candidates else supported[-1]
+
+    @staticmethod
+    def _r2i_choose_aspect(profile: dict[str, Any], dimensions: Optional[tuple[int, int]]) -> Optional[str]:
+        supported = profile.get("aspect_ratios") or []
+        if "auto" in supported:
+            return "auto"
+        if not supported:
+            return None
+        if not dimensions or not dimensions[1]:
+            return supported[0]
+        actual = dimensions[0] / dimensions[1]
+        candidates = []
+        for ratio in supported:
+            try:
+                left, right = str(ratio).split(":", 1)
+                numeric = float(left) / float(right)
+                candidates.append((abs(math.log(max(numeric, 1e-6) / max(actual, 1e-6))), str(ratio)))
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+        return min(candidates, key=lambda item: item[0])[1] if candidates else supported[0]
+
+    @app_commands.command(
+        name="r2i",
+        description="Create an image using up to five references from your R2V image library.",
+    )
+    @app_commands.describe(model="Choose the reference-to-image edit model.")
+    @app_commands.choices(model=R2I_MODEL_CHOICES)
+    async def r2i(
+        self, interaction: discord.Interaction, model: app_commands.Choice[str],
+    ):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await send_ephemeral(interaction, "❌ `/r2i` can only be used inside the server.")
+            return
+        if not has_video_access(interaction.user):
+            await send_video_role_locked(interaction)
+            return
+        if not VENICE_API_KEY:
+            await send_ephemeral(interaction, "❌ `VENICE_API_KEY` is missing.")
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            profile = await self._get_r2i_model_profile(model.value)
+            images = await self.r2v_projects.list_library_images(
+                interaction.guild.id, interaction.user.id
+            )
+        except Exception as exc:
+            logger.exception("[R2I] Model/library setup failed for user=%s", interaction.user.id)
+            await interaction.followup.send(
+                f"❌ Could not prepare R2I: {sanitize_error_text(str(exc), 400)}",
+                ephemeral=True,
+            )
+            return
+
+        if not images:
+            await interaction.followup.send(
+                "Your shared reference image library is empty. Add images with `/r2v_image_add`.",
+                ephemeral=True,
+            )
+            return
+
+        max_images = min(R2I_MAX_REFERENCES, int(profile["max_input_images"]))
+        if max_images < R2I_MAX_REFERENCES:
+            intro = (
+                f"Venice currently allows **{max_images}** references for this model. "
+                "The selection limit has been adjusted automatically.\n\n"
+            )
+        else:
+            intro = ""
+        view = R2IImageSelectionView(
+            cog=self,
+            owner_id=interaction.user.id,
+            guild_id=interaction.guild.id,
+            model_key=model.value,
+            profile=profile,
+            images=images,
+        )
+        await interaction.followup.send(
+            intro + view._summary() + "\n\nSelect the references for this image:",
+            ephemeral=True,
+            view=view,
+        )
+
+    async def _process_r2i_submission(
+        self,
+        *,
+        interaction: discord.Interaction,
+        model_key: str,
+        profile: dict[str, Any],
+        prompt: str,
+        selected_images: list[dict[str, Any]],
+    ):
+        trace_id = uuid.uuid4().hex[:8]
+        prompt = (prompt or "").strip()
+        urls = [str(item.get("source_url") or "").strip() for item in selected_images]
+        if not prompt:
+            await interaction.followup.send("❌ Please enter an image prompt.", ephemeral=True)
+            return
+        if len(prompt) > int(profile.get("prompt_limit") or 10000):
+            await interaction.followup.send(
+                f"❌ Prompt exceeds this model's {profile['prompt_limit']:,}-character limit.",
+                ephemeral=True,
+            )
+            return
+        if not urls or len(urls) > min(R2I_MAX_REFERENCES, int(profile.get("max_input_images") or 1)):
+            await interaction.followup.send("❌ The selected reference count is not supported.", ephemeral=True)
+            return
+        for url in urls:
+            parsed = urlparse(url)
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username or parsed.password):
+                await interaction.followup.send(
+                    "❌ One of the saved references has an invalid public image URL.",
+                    ephemeral=True,
+                )
+                return
+
+        await self._ensure_session()
+        assert self.session is not None
+
+        # Inspect the first (base) reference to choose a resolution and, when
+        # the model has no auto ratio, the closest supported output ratio.
+        dimensions = None
+        try:
+            first_bytes, _ = await self._download_r2v_url(urls[0], role="image")
+            if PILImage is not None:
+                with PILImage.open(io.BytesIO(first_bytes)) as image:
+                    image.seek(0)
+                    image.load()
+                    image = PILImageOps.exif_transpose(image) if PILImageOps else image
+                    dimensions = tuple(int(value) for value in image.size)
+        except Exception as exc:
+            logger.warning("[R2I %s] Could not inspect base reference dimensions: %s", trace_id, exc)
+
+        resolution = self._r2i_choose_resolution(profile, dimensions)
+        aspect_ratio = self._r2i_choose_aspect(profile, dimensions)
+        qualities = profile.get("qualities") or []
+        quality = profile.get("default_quality")
+        if quality not in qualities:
+            quality = "high" if "high" in qualities else (qualities[0] if qualities else None)
+
+        payload: dict[str, Any] = {
+            "modelId": profile["id"],
+            "prompt": prompt,
+            "images": urls,
+            "safe_mode": False,
+        }
+        if aspect_ratio:
+            payload["aspect_ratio"] = aspect_ratio
+        if resolution:
+            payload["resolution"] = resolution
+        if quality:
+            payload["quality"] = quality
+
+        logger.info(
+            "[R2I %s] STAGE=request_begin user=%s model=%s images=%d resolution=%s aspect=%s quality=%s dimensions=%s",
+            trace_id, interaction.user.id, profile["id"], len(urls),
+            resolution or "model-default", aspect_ratio or "model-default",
+            quality or "model-default", dimensions,
+        )
+        headers = {
+            "Authorization": f"Bearer {VENICE_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        timeout = aiohttp.ClientTimeout(total=900, connect=20, sock_read=180)
+        try:
+            async with self.session.post(
+                "https://api.venice.ai/api/v1/image/multi-edit",
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+            ) as response:
+                body = await response.read()
+                if response.status != 200:
+                    detail = body.decode("utf-8", errors="replace")
+                    logger.warning(
+                        "[R2I %s] STAGE=request_failed status=%s body=%s",
+                        trace_id, response.status, sanitize_error_text(detail, 700),
+                    )
+                    await interaction.followup.send(
+                        f"❌ Venice image edit failed ({response.status}): "
+                        f"{sanitize_error_text(detail, 500)}",
+                        ephemeral=True,
+                    )
+                    return
+        except asyncio.TimeoutError:
+            await interaction.followup.send(
+                "❌ R2I timed out while waiting for Venice. No image was returned.",
+                ephemeral=True,
+            )
+            return
+        except Exception as exc:
+            logger.exception("[R2I %s] STAGE=request_exception", trace_id)
+            await interaction.followup.send(
+                f"❌ Could not contact Venice: {sanitize_error_text(str(exc), 400)}",
+                ephemeral=True,
+            )
+            return
+
+        if not body or not looks_like_image(body):
+            await interaction.followup.send(
+                "❌ Venice returned an empty or invalid image file.",
+                ephemeral=True,
+            )
+            return
+
+        if body.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+            filename = "r2i_result.png"
+        elif body.startswith(b"\\xff\\xd8\\xff"):
+            filename = "r2i_result.jpg"
+        elif body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+            filename = "r2i_result.webp"
+        else:
+            filename = "r2i_result.png"
+
+        embed = discord.Embed(
+            title=f"🖼️ R2I · {R2I_MODELS[model_key]['label']}",
+            description=(
+                f"{len(urls)} reference image(s) · "
+                f"{resolution or 'Model default resolution'} · "
+                f"{aspect_ratio or 'Model default aspect ratio'}"
+            ),
+            color=discord.Color.dark_teal(),
+            timestamp=utc_now(),
+        )
+        embed.set_image(url=f"attachment://{filename}")
+        try:
+            await interaction.followup.send(
+                content="✅ Your reference-to-image render is ready.",
+                embed=embed,
+                file=discord.File(io.BytesIO(body), filename=filename),
+                ephemeral=True,
+            )
+            logger.info("[R2I %s] STAGE=success bytes=%d", trace_id, len(body))
+        except Exception as exc:
+            logger.exception("[R2I %s] STAGE=discord_delivery_failed", trace_id)
+            await interaction.followup.send(
+                f"❌ Venice created the image, but Discord could not deliver it: "
+                f"{sanitize_error_text(str(exc), 300)}",
+                ephemeral=True,
+            )
 
     @app_commands.command(
         name="r2v",
