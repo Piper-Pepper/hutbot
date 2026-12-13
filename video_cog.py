@@ -1132,12 +1132,28 @@ class R2IPreparedPreviewView(discord.ui.View):
         select.callback = self._select_aspect
         return select
 
+    def _sync_selection_defaults(self):
+        """Keep Discord's visible dropdown defaults aligned with the stored selections."""
+        for child in self.children:
+            if not isinstance(child, discord.ui.Select):
+                continue
+            if child.placeholder == "Output resolution":
+                selected = self.selected_resolution
+            elif child.placeholder == "Aspect ratio":
+                selected = self.selected_aspect
+            else:
+                continue
+            for option in child.options:
+                option.default = option.value == selected
+
     async def _select_resolution(self, interaction: discord.Interaction):
         self.selected_resolution = interaction.data["values"][0]
+        self._sync_selection_defaults()
         await interaction.response.edit_message(view=self)
 
     async def _select_aspect(self, interaction: discord.Interaction):
         self.selected_aspect = interaction.data["values"][0]
+        self._sync_selection_defaults()
         await interaction.response.edit_message(view=self)
 
     async def interaction_check(self, interaction: discord.Interaction):
