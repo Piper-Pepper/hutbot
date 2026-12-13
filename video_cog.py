@@ -149,9 +149,29 @@ R2I_MODELS = {
         "label": "Krea 3",
         "edit_model_id": "krea-3-edit",
     },
-    "gpt26_sunburst": {
-        "label": "GPT Image 2.6 Sunburst",
-        "edit_model_id": "gpt-image-2-6-sunburst-edit",
+    "seedream55": {
+        "label": "Seedream V5.5",
+        "edit_model_id": "seedream-v5-5-edit",
+    },
+    "seedream5_pro": {
+        "label": "Seedream V5 Pro",
+        "edit_model_id": "seedream-v5-pro-edit",
+    },
+    "qwen21_pro": {
+        "label": "Qwen Image 2.1 Pro",
+        "edit_model_id": "qwen-image-2-1-pro-edit",
+    },
+    "flux3": {
+        "label": "Flux 3",
+        "edit_model_id": "flux-3-image-edit",
+    },
+    "ideogram45": {
+        "label": "Ideogram V4.5",
+        "edit_model_id": "ideogram-v4-5-edit",
+    },
+    "gpt25_flare": {
+        "label": "GPT Image 2.5 Flare",
+        "edit_model_id": "gpt-image-2-5-flare-edit",
     },
     "qwen3_pro": {
         "label": "Qwen Image 3 Pro",
@@ -160,10 +180,17 @@ R2I_MODELS = {
 }
 R2I_MODEL_CHOICES = [
     app_commands.Choice(name="Krea 3", value="krea3"),
-    app_commands.Choice(name="GPT Image 2.6 Sunburst", value="gpt26_sunburst"),
+    app_commands.Choice(name="Seedream V5.5", value="seedream55"),
+    app_commands.Choice(name="Seedream V5 Pro", value="seedream5_pro"),
+    app_commands.Choice(name="Qwen Image 2.1 Pro", value="qwen21_pro"),
+    app_commands.Choice(name="Flux 3", value="flux3"),
+    app_commands.Choice(name="Ideogram V4.5", value="ideogram45"),
+    app_commands.Choice(name="GPT Image 2.5 Flare", value="gpt25_flare"),
     app_commands.Choice(name="Qwen Image 3 Pro", value="qwen3_pro"),
 ]
-R2I_MAX_REFERENCES = 5
+# Global ceiling only. The actual selectable count is reduced per model
+# using Venice's live maxInputImages/combineImages constraints.
+R2I_MAX_REFERENCES = 10
 
 # Optional model-specific parent channels. Each model gets its own private
 # per-user workspace thread underneath the configured parent channel.
@@ -180,7 +207,12 @@ R2V_WORKSPACE_CHANNEL_ENVS = {
 }
 R2I_WORKSPACE_CHANNEL_ENVS = {
     "krea3": "R2I_CHANNEL_KREA3_ID",
-    "gpt26_sunburst": "R2I_CHANNEL_GPT26_SUNBURST_ID",
+    "seedream55": "R2I_CHANNEL_SEEDREAM55_ID",
+    "seedream5_pro": "R2I_CHANNEL_SEEDREAM5_PRO_ID",
+    "qwen21_pro": "R2I_CHANNEL_QWEN21_PRO_ID",
+    "flux3": "R2I_CHANNEL_FLUX3_ID",
+    "ideogram45": "R2I_CHANNEL_IDEOGRAM45_ID",
+    "gpt25_flare": "R2I_CHANNEL_GPT25_FLARE_ID",
     "qwen3_pro": "R2I_CHANNEL_QWEN3_PRO_ID",
 }
 
@@ -1274,7 +1306,7 @@ class R2IThreadPromptView(discord.ui.View):
 
 
 class R2IImageSelectionView(discord.ui.View):
-    """Select up to five images from the existing personal R2V image library."""
+    """Select the model-supported number of images from the shared R2V image library."""
 
     def __init__(self, *, cog, owner_id, guild_id, model_key, profile, images, page=0):
         super().__init__(timeout=300)
@@ -3024,7 +3056,7 @@ class VeniceVideoCog(commands.Cog):
 
     @app_commands.command(
         name="r2i",
-        description="Create an image using up to five references from your R2V image library.",
+        description="Create an image using multiple references from your R2V image library.",
     )
     @app_commands.describe(model="Choose the reference-to-image edit model.")
     @app_commands.choices(model=R2I_MODEL_CHOICES)
