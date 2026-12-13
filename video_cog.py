@@ -6,6 +6,7 @@ import json
 import ipaddress
 import socket
 import io
+import sqlite3
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import logging
 import math
@@ -163,6 +164,25 @@ R2I_MODEL_CHOICES = [
     app_commands.Choice(name="Qwen Image 3 Pro", value="qwen3_pro"),
 ]
 R2I_MAX_REFERENCES = 5
+
+# Optional model-specific parent channels. Each model gets its own private
+# per-user workspace thread underneath the configured parent channel.
+R2V_WORKSPACE_CHANNEL_ENVS = {
+    "minimax": "R2V_CHANNEL_MINIMAX_ID",
+    "seedance": "R2V_CHANNEL_SEEDANCE_ID",
+    "seedance_mini": "R2V_CHANNEL_SEEDANCE_MINI_ID",
+    "seedance_fast": "R2V_CHANNEL_SEEDANCE_FAST_ID",
+    "seedance_25_flash": "R2V_CHANNEL_SEEDANCE_25_FLASH_ID",
+    "wan3": "R2V_CHANNEL_WAN3_ID",
+    "wan3pro": "R2V_CHANNEL_WAN3_PRO_ID",
+    "happywan_prime": "R2V_CHANNEL_HAPPYWAN_PRIME_ID",
+    "happywan_reference": "R2V_CHANNEL_HAPPYWAN_REFERENCE_ID",
+}
+R2I_WORKSPACE_CHANNEL_ENVS = {
+    "krea3": "R2I_CHANNEL_KREA3_ID",
+    "gpt26_sunburst": "R2I_CHANNEL_GPT26_SUNBURST_ID",
+    "qwen3_pro": "R2I_CHANNEL_QWEN3_PRO_ID",
+}
 
 R2V_IMAGE_LIMITS = {
     "minimax": 20,
@@ -521,6 +541,8 @@ class R2VThreadPromptView(discord.ui.View):
         self.selected_images = list(selected_images)
         self.cache_token, self.thread = cache_token, thread
         self.prompt_after_id = int(prompt_after_id)
+        self.resolution = resolution
+        self.aspect_ratio = aspect_ratio
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id:
@@ -674,8 +696,12 @@ class R2VPreparedPreviewView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         thread = None
         try:
-            thread = await self.cog._get_or_create_r2v_workspace_thread(
-                guild=interaction.guild, user=interaction.user, parent=parent)
+            parent = await self.cog._resolve_model_workspace_parent(
+                interaction=interaction, workspace_kind="r2v", model_key=self.model_key)
+            thread = await self.cog._get_or_create_model_workspace_thread(
+                guild=interaction.guild, user=interaction.user, parent=parent,
+                workspace_kind="r2v", model_key=self.model_key,
+                model_label=R2V_MODELS[self.model_key]["label"])
 
             embeds = []
             for index, item in enumerate(self.selected_images, 1):
@@ -1037,6 +1063,50 @@ class R2IPreparedPreviewView(discord.ui.View):
         self.profile = dict(profile)
         self.selected_images = list(selected_images)
         self.cache_token = cache_token
+        supported_resolutions = [str(v).upper() for v in self.profile.get("resolutions", [])]
+        supported_resolutions = [v for v in supported_resolutions if v in {"1K", "2K", "4K"}]
+        self.resolution_options = ["auto"] + sorted(set(supported_resolutions), key=lambda v: {"1K": 1, "2K": 2, "4K": 3}[v])
+        supported_aspects = [str(v) for v in self.profile.get("aspect_ratios", []) if str(v).lower() != "auto"]
+        self.aspect_options = ["auto"] + list(dict.fromkeys(supported_aspects))
+        default_resolution = str(self.profile.get("default_resolution") or "auto").upper()
+        self.selected_resolution = default_resolution if default_resolution in self.resolution_options else "auto"
+        self.selected_aspect = "auto"
+        self.add_item(self._resolution_select())
+        self.add_item(self._aspect_select())
+
+    def _resolution_select(self):
+        select = discord.ui.Select(
+            placeholder="Output resolution",
+            min_values=1, max_values=1,
+            options=[discord.SelectOption(
+                label=("Auto (model default)" if value == "auto" else value),
+                value=value, default=value == self.selected_resolution,
+            ) for value in self.resolution_options[:25]],
+            row=0,
+        )
+        select.callback = self._select_resolution
+        return select
+
+    def _aspect_select(self):
+        select = discord.ui.Select(
+            placeholder="Aspect ratio",
+            min_values=1, max_values=1,
+            options=[discord.SelectOption(
+                label=("Auto (match model/reference)" if value == "auto" else value),
+                value=value, default=value == self.selected_aspect,
+            ) for value in self.aspect_options[:25]],
+            row=1,
+        )
+        select.callback = self._select_aspect
+        return select
+
+    async def _select_resolution(self, interaction: discord.Interaction):
+        self.selected_resolution = interaction.data["values"][0]
+        await interaction.response.edit_message(view=self)
+
+    async def _select_aspect(self, interaction: discord.Interaction):
+        self.selected_aspect = interaction.data["values"][0]
+        await interaction.response.edit_message(view=self)
 
     async def interaction_check(self, interaction: discord.Interaction):
         if interaction.user.id != self.owner_id:
@@ -1067,9 +1137,13 @@ class R2IPreparedPreviewView(discord.ui.View):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            thread = await self.cog._get_or_create_r2v_workspace_thread(
-                guild=interaction.guild, user=interaction.user, parent=parent
-            )
+            parent = await self.cog._resolve_model_workspace_parent(
+                interaction=interaction, workspace_kind="r2i", model_key=self.model_key)
+            thread = await self.cog._get_or_create_model_workspace_thread(
+                guild=interaction.guild, user=interaction.user, parent=parent,
+                workspace_kind="r2i", model_key=self.model_key,
+                model_label=R2I_MODELS[self.model_key]["label"])
+
             embeds = []
             for index, item in enumerate(self.selected_images, 1):
                 embed = discord.Embed(
@@ -1097,6 +1171,7 @@ class R2IPreparedPreviewView(discord.ui.View):
                 profile=self.profile, selected_images=self.selected_images,
                 cache_token=self.cache_token, thread=thread,
                 prompt_after_id=setup_message.id,
+                resolution=self.selected_resolution, aspect_ratio=self.selected_aspect,
             )
             await setup_message.edit(view=prompt_view)
             await interaction.followup.send(
@@ -1117,7 +1192,7 @@ class R2IThreadPromptView(discord.ui.View):
     """Captures a normal thread message as the R2I prompt, like the R2V flow."""
 
     def __init__(self, *, cog, owner_id, model_key, profile, selected_images,
-                 cache_token, thread, prompt_after_id):
+                 cache_token, thread, prompt_after_id, resolution="auto", aspect_ratio="auto"):
         super().__init__(timeout=900)
         self.cog = cog
         self.owner_id = int(owner_id)
@@ -1127,6 +1202,8 @@ class R2IThreadPromptView(discord.ui.View):
         self.cache_token = cache_token
         self.thread = thread
         self.prompt_after_id = int(prompt_after_id)
+        self.resolution = resolution
+        self.aspect_ratio = aspect_ratio
 
     async def interaction_check(self, interaction: discord.Interaction):
         if interaction.user.id != self.owner_id:
@@ -1180,6 +1257,8 @@ class R2IThreadPromptView(discord.ui.View):
                 profile=self.profile,
                 prompt=prompt,
                 selected_images=self.selected_images,
+                resolution_override=self.resolution,
+                aspect_override=self.aspect_ratio,
             )
         finally:
             self.cog._r2i_prepared_sessions.pop(self.cache_token, None)
@@ -1373,15 +1452,63 @@ class VeniceVideoCog(commands.Cog):
         self._r2v_prepared_session_ttl = 15 * 60
         self._r2i_prepared_sessions: dict[str, dict[str, Any]] = {}
         self._r2i_prepared_session_ttl = 15 * 60
-        self._r2v_thread_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._r2v_thread_locks: dict[tuple[int, int, str, str], asyncio.Lock] = {}
         self._starter_ready = False
 
-    async def _get_or_create_r2v_workspace_thread(self, *, guild, user, parent):
-        """Return this user's persistent private R2V workspace in the guild."""
-        key = (int(guild.id), int(user.id))
+    async def _workspace_db_call(self, operation, *args):
+        """Run the small workspace-index query without blocking Discord's loop."""
+        db_path = getattr(self.r2v_projects, "db_path", None)
+        if not db_path:
+            db_path = os.getenv("R2V_WORKSPACE_THREADS_DB", "r2v_workspace_threads.sqlite3")
+        db_path = str(db_path)
+
+        def run():
+            with sqlite3.connect(db_path, timeout=20) as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS model_workspace_threads (
+                        guild_id INTEGER NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        workspace_kind TEXT NOT NULL,
+                        model_key TEXT NOT NULL,
+                        thread_id INTEGER NOT NULL,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (guild_id, user_id, workspace_kind, model_key)
+                    )
+                """)
+                if operation == "get":
+                    row = conn.execute(
+                        "SELECT thread_id FROM model_workspace_threads "
+                        "WHERE guild_id=? AND user_id=? AND workspace_kind=? AND model_key=?",
+                        args,
+                    ).fetchone()
+                    return int(row[0]) if row else None
+                if operation == "set":
+                    conn.execute(
+                        "INSERT INTO model_workspace_threads "
+                        "(guild_id,user_id,workspace_kind,model_key,thread_id) VALUES (?,?,?,?,?) "
+                        "ON CONFLICT(guild_id,user_id,workspace_kind,model_key) DO UPDATE SET "
+                        "thread_id=excluded.thread_id, updated_at=CURRENT_TIMESTAMP",
+                        args,
+                    )
+                    return True
+                if operation == "delete":
+                    conn.execute(
+                        "DELETE FROM model_workspace_threads "
+                        "WHERE guild_id=? AND user_id=? AND workspace_kind=? AND model_key=?",
+                        args,
+                    )
+                    return True
+                raise ValueError("Unknown workspace DB operation")
+        return await asyncio.to_thread(run)
+
+    async def _get_or_create_model_workspace_thread(
+        self, *, guild, user, parent, workspace_kind: str, model_key: str, model_label: str
+    ):
+        """Return this user's persistent private thread for one exact model."""
+        key = (int(guild.id), int(user.id), workspace_kind, model_key)
         lock = self._r2v_thread_locks.setdefault(key, asyncio.Lock())
         async with lock:
-            thread_id = await self.r2v_projects.get_workspace_thread_id(*key)
+            thread_id = await self._workspace_db_call("get", *key)
             thread = None
             if thread_id:
                 try:
@@ -1390,46 +1517,66 @@ class VeniceVideoCog(commands.Cog):
                         candidate = await self.bot.fetch_channel(thread_id)
                     if (isinstance(candidate, discord.Thread)
                             and candidate.guild.id == guild.id
+                            and candidate.parent_id == parent.id
                             and candidate.type == discord.ChannelType.private_thread):
                         thread = candidate
-                        if thread.locked:
+                        if thread.locked or thread.archived:
                             await thread.edit(archived=False, locked=False,
-                                              reason="Reopen user's R2V workspace")
-                        elif thread.archived:
-                            await thread.edit(archived=False,
-                                              reason="Reopen user's R2V workspace")
-                        # PUT thread-members is idempotent and ensures access if
-                        # membership was removed or the bot cache is incomplete.
+                                              reason=f"Reopen {workspace_kind} model workspace")
                         await thread.add_user(user)
-                    else:
-                        thread = None
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    logger.info("[R2V] Stored workspace unavailable; recreating | guild=%s user=%s thread=%s",
-                                guild.id, user.id, thread_id)
+                    logger.info("[%s] Stored model workspace unavailable | guild=%s user=%s model=%s thread=%s",
+                                workspace_kind.upper(), guild.id, user.id, model_key, thread_id)
                     thread = None
                 except Exception:
-                    logger.exception("[R2V] Could not reopen stored workspace | guild=%s user=%s",
-                                     guild.id, user.id)
+                    logger.exception("[%s] Could not reopen stored model workspace | guild=%s user=%s model=%s",
+                                     workspace_kind.upper(), guild.id, user.id, model_key)
                     thread = None
-
                 if thread is None:
-                    await self.r2v_projects.delete_workspace_thread_id(*key)
+                    await self._workspace_db_call("delete", *key)
 
             if thread is None:
+                prefix = "r2v" if workspace_kind == "r2v" else "r2i"
+                safe_model = re.sub(r"[^a-z0-9-]+", "-", model_key.lower()).strip("-")[:16]
                 thread = await parent.create_thread(
-                    name=f"r2v-{user.display_name[:35]}",
+                    name=f"{prefix}-{safe_model}-{user.display_name[:20]}",
                     type=discord.ChannelType.private_thread,
                     invitable=False,
-                    reason="Create persistent private R2V prompt workspace")
+                    reason=f"Create private {workspace_kind.upper()} workspace for {model_label}",
+                )
                 try:
                     await thread.add_user(user)
-                    await self.r2v_projects.set_workspace_thread_id(*key, thread.id)
+                    await self._workspace_db_call("set", *key, int(thread.id))
                 except Exception:
                     with contextlib.suppress(Exception):
-                        await thread.delete(reason="R2V workspace setup failed")
+                        await thread.delete(reason="Model workspace setup failed")
                     raise
-
             return thread
+
+    async def _resolve_model_workspace_parent(
+        self, *, interaction: discord.Interaction, workspace_kind: str, model_key: str
+    ):
+        """Resolve configured per-model parent channel, preserving legacy fallback."""
+        env_map = R2V_WORKSPACE_CHANNEL_ENVS if workspace_kind == "r2v" else R2I_WORKSPACE_CHANNEL_ENVS
+        env_name = env_map.get(model_key)
+        raw_id = os.getenv(env_name, "").strip() if env_name else ""
+        if not raw_id:
+            parent = interaction.channel
+            if isinstance(parent, discord.Thread):
+                parent = parent.parent
+            if isinstance(parent, discord.TextChannel):
+                return parent
+            raise RuntimeError(f"Set {env_name} to the model's parent text-channel ID.")
+        try:
+            channel_id = int(raw_id)
+        except ValueError:
+            raise RuntimeError(f"{env_name} must contain a numeric Discord channel ID.")
+        parent = self.bot.get_channel(channel_id)
+        if parent is None:
+            parent = await self.bot.fetch_channel(channel_id)
+        if not isinstance(parent, discord.TextChannel) or parent.guild.id != interaction.guild.id:
+            raise RuntimeError(f"{env_name} must point to a text channel in this server.")
+        return parent
 
     # ---------- lifecycle ----------
     async def _ensure_session(self):
@@ -2945,6 +3092,8 @@ class VeniceVideoCog(commands.Cog):
         profile: dict[str, Any],
         prompt: str,
         selected_images: list[dict[str, Any]],
+        resolution_override: Optional[str] = None,
+        aspect_override: Optional[str] = None,
     ):
         trace_id = uuid.uuid4().hex[:8]
         prompt = (prompt or "").strip()
@@ -2990,8 +3139,16 @@ class VeniceVideoCog(commands.Cog):
             )
             return
 
-        resolution = self._r2i_choose_resolution(profile, dimensions)
-        aspect_ratio = self._r2i_choose_aspect(profile, dimensions)
+        resolution = (
+            str(resolution_override).upper()
+            if resolution_override and str(resolution_override).lower() != "auto"
+            else self._r2i_choose_resolution(profile, dimensions)
+        )
+        aspect_ratio = (
+            str(aspect_override)
+            if aspect_override and str(aspect_override).lower() != "auto"
+            else self._r2i_choose_aspect(profile, dimensions)
+        )
         qualities = profile.get("qualities") or []
         quality = profile.get("default_quality")
         if quality not in qualities:
@@ -3023,6 +3180,19 @@ class VeniceVideoCog(commands.Cog):
             "Content-Type": "application/json",
         }
         timeout = aiohttp.ClientTimeout(total=900, connect=20, sock_read=180)
+        progress_message = None
+        if isinstance(interaction.channel, (discord.Thread, discord.TextChannel)):
+            with contextlib.suppress(Exception):
+                progress_message = await interaction.channel.send(
+                    f"⏳ <@{interaction.user.id}> · **{R2I_MODELS[model_key]['label']}** is creating your image…",
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+
+        async def update_r2i_progress(message: str):
+            if progress_message is not None:
+                with contextlib.suppress(Exception):
+                    await progress_message.edit(content=message)
+
         try:
             async with self.session.post(
                 "https://api.venice.ai/api/v1/image/multi-edit",
@@ -3037,6 +3207,9 @@ class VeniceVideoCog(commands.Cog):
                         "[R2I %s] STAGE=request_failed status=%s body=%s",
                         trace_id, response.status, sanitize_error_text(detail, 700),
                     )
+                    await update_r2i_progress(
+                        f"❌ <@{interaction.user.id}> · **{R2I_MODELS[model_key]['label']}** failed ({response.status})."
+                    )
                     await interaction.followup.send(
                         f"❌ Venice image edit failed ({response.status}): "
                         f"{sanitize_error_text(detail, 500)}",
@@ -3044,6 +3217,9 @@ class VeniceVideoCog(commands.Cog):
                     )
                     return
         except asyncio.TimeoutError:
+            await update_r2i_progress(
+                f"⌛ <@{interaction.user.id}> · **{R2I_MODELS[model_key]['label']}** timed out."
+            )
             await interaction.followup.send(
                 "❌ R2I timed out while waiting for Venice. No image was returned.",
                 ephemeral=True,
@@ -3051,6 +3227,9 @@ class VeniceVideoCog(commands.Cog):
             return
         except Exception as exc:
             logger.exception("[R2I %s] STAGE=request_exception", trace_id)
+            await update_r2i_progress(
+                f"❌ <@{interaction.user.id}> · **{R2I_MODELS[model_key]['label']}** could not contact Venice."
+            )
             await interaction.followup.send(
                 f"❌ Could not contact Venice: {sanitize_error_text(str(exc), 400)}",
                 ephemeral=True,
@@ -3058,6 +3237,9 @@ class VeniceVideoCog(commands.Cog):
             return
 
         if not body or not looks_like_image(body):
+            await update_r2i_progress(
+                f"❌ <@{interaction.user.id}> · **{R2I_MODELS[model_key]['label']}** returned an invalid image."
+            )
             await interaction.followup.send(
                 "❌ Venice returned an empty or invalid image file.",
                 ephemeral=True,
@@ -3085,15 +3267,27 @@ class VeniceVideoCog(commands.Cog):
         )
         embed.set_image(url=f"attachment://{filename}")
         try:
-            await interaction.followup.send(
-                content="✅ Your reference-to-image render is ready.",
+            target = interaction.channel
+            if not isinstance(target, (discord.Thread, discord.TextChannel)):
+                raise RuntimeError("The R2I result channel is unavailable.")
+            await target.send(
+                content=f"✅ <@{interaction.user.id}> · Reference-to-image render complete.",
                 embed=embed,
                 file=discord.File(io.BytesIO(body), filename=filename),
-                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions(users=True),
             )
-            logger.info("[R2I %s] STAGE=success bytes=%d", trace_id, len(body))
+            await update_r2i_progress(
+                f"✅ <@{interaction.user.id}> · **{R2I_MODELS[model_key]['label']}** image ready."
+            )
+            await interaction.followup.send(
+                "✅ Your image is ready in your private model workspace.", ephemeral=True
+            )
+            logger.info("[R2I %s] STAGE=success bytes=%d channel=%s", trace_id, len(body), target.id)
         except Exception as exc:
             logger.exception("[R2I %s] STAGE=discord_delivery_failed", trace_id)
+            await update_r2i_progress(
+                f"⚠️ <@{interaction.user.id}> · Venice created the image, but Discord delivery failed."
+            )
             await interaction.followup.send(
                 f"❌ Venice created the image, but Discord could not deliver it: "
                 f"{sanitize_error_text(str(exc), 300)}",
