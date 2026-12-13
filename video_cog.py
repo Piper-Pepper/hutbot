@@ -2971,55 +2971,22 @@ class VeniceVideoCog(commands.Cog):
                 )
                 return
 
-        await self._ensure_session()
-        assert self.session is not None
-
-        # Download every Discord/library reference into RAM, validate it and
-        # normalize it to a clean baseline JPEG before uploading to Venice.
-        # Venice receives real multipart file parts, never Discord CDN URLs.
-        prepared_images: list[tuple[bytes, str]] = []
-        dimensions = None
-        total_bytes = 0
+        # Match the working R2V reference path: pass public library URLs to
+        # Venice instead of downloading them through the bot. This avoids
+        # Imgur rate limits on Railway. Venice /image/multi-edit accepts an
+        # application/json body with an ordered images[] URL array.
+        first_image = selected_images[0]
         try:
-            for index, (item, url) in enumerate(zip(selected_images, urls), 1):
-                try:
-                    binary, _mime = await self._download_r2v_url(url, role="image")
-                except Exception as download_exc:
-                    fallback_url = self._discord_png_fallback_url(url)
-                    if not fallback_url or fallback_url == url:
-                        raise
-                    logger.info("[R2I %s] STAGE=discord_png_fallback image=%d", trace_id, index)
-                    try:
-                        binary, _mime = await self._download_r2v_url(fallback_url, role="image")
-                    except Exception:
-                        raise download_exc
-
-                normalized = self._normalize_reference_image(binary)
-                if len(normalized) >= 25 * 1024 * 1024:
-                    raise ValueError(f"Reference image {index} is still 25 MB or larger after normalization.")
-                with PILImage.open(io.BytesIO(normalized)) as image:
-                    image.load()
-                    width, height = image.size
-                if width < 64 or height < 64 or width * height < 65536:
-                    raise ValueError(
-                        f"Reference image {index} is too small. Venice requires at least 64 px per side and 65,536 pixels total."
-                    )
-                if index == 1:
-                    dimensions = (int(width), int(height))
-                total_bytes += len(normalized)
-                if total_bytes > 100 * 1024 * 1024:
-                    raise ValueError("The selected references exceed the 100 MB combined upload limit.")
-                prepared_images.append((normalized, f"reference_{index}.jpg"))
-                logger.info(
-                    "[R2I %s] STAGE=reference_ready image=%d bytes=%d dimensions=%sx%s source=%s",
-                    trace_id, index, len(normalized), width, height, urlparse(url).hostname or "unknown",
-                )
-        except Exception as exc:
-            logger.warning("[R2I %s] STAGE=reference_download_failed image_count=%d error=%s",
-                           trace_id, len(prepared_images), sanitize_error_text(str(exc), 300))
+            raw_width = first_image.get("width")
+            raw_height = first_image.get("height")
+            dimensions = (int(raw_width), int(raw_height)) if raw_width and raw_height else None
+            if dimensions and (dimensions[0] < 64 or dimensions[1] < 64
+                               or dimensions[0] * dimensions[1] < 65536):
+                raise ValueError("The first reference image is too small for Venice.")
+        except (TypeError, ValueError) as exc:
             await interaction.followup.send(
-                f"❌ Could not prepare reference image {len(prepared_images) + 1}: "
-                f"{sanitize_error_text(str(exc), 350)}", ephemeral=True,
+                f"❌ Could not read the first reference image dimensions: {sanitize_error_text(str(exc), 250)}",
+                ephemeral=True,
             )
             return
 
@@ -3030,32 +2997,37 @@ class VeniceVideoCog(commands.Cog):
         if quality not in qualities:
             quality = "high" if "high" in qualities else (qualities[0] if qualities else None)
 
-        form = aiohttp.FormData()
-        form.add_field("modelId", profile["id"])
-        form.add_field("prompt", prompt)
-        form.add_field("safe_mode", "false")
+        payload: dict[str, Any] = {
+            "modelId": profile["id"],
+            "prompt": prompt,
+            "images": urls,
+            "safe_mode": False,
+        }
         if aspect_ratio:
-            form.add_field("aspect_ratio", aspect_ratio)
+            payload["aspect_ratio"] = aspect_ratio
         if resolution:
-            form.add_field("resolution", resolution)
+            payload["resolution"] = resolution
         if quality:
-            form.add_field("quality", quality)
-        for image_bytes, filename in prepared_images:
-            form.add_field("images", image_bytes, filename=filename, content_type="image/jpeg")
+            payload["quality"] = quality
 
         logger.info(
-            "[R2I %s] STAGE=request_begin user=%s model=%s images=%d upload_bytes=%d mode=multipart resolution=%s aspect=%s quality=%s dimensions=%s",
-            trace_id, interaction.user.id, profile["id"], len(prepared_images), total_bytes,
+            "[R2I %s] STAGE=request_begin user=%s model=%s images=%d mode=direct_urls resolution=%s aspect=%s quality=%s dimensions=%s",
+            trace_id, interaction.user.id, profile["id"], len(urls),
             resolution or "model-default", aspect_ratio or "model-default",
             quality or "model-default", dimensions,
         )
-        headers = {"Authorization": f"Bearer {VENICE_API_KEY}"}
+        await self._ensure_session()
+        assert self.session is not None
+        headers = {
+            "Authorization": f"Bearer {VENICE_API_KEY}",
+            "Content-Type": "application/json",
+        }
         timeout = aiohttp.ClientTimeout(total=900, connect=20, sock_read=180)
         try:
             async with self.session.post(
                 "https://api.venice.ai/api/v1/image/multi-edit",
                 headers=headers,
-                data=form,
+                json=payload,
                 timeout=timeout,
             ) as response:
                 body = await response.read()
