@@ -1026,6 +1026,174 @@ class R2IPromptModal(discord.ui.Modal):
         )
 
 
+class R2IPreparedPreviewView(discord.ui.View):
+    """Opens the same private prompt-workspace pattern used by R2V."""
+
+    def __init__(self, *, cog, owner_id, model_key, profile, selected_images, cache_token):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.owner_id = int(owner_id)
+        self.model_key = model_key
+        self.profile = dict(profile)
+        self.selected_images = list(selected_images)
+        self.cache_token = cache_token
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This prepared R2I image set belongs to another user.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Open R2I prompt workspace", style=discord.ButtonStyle.success, emoji="📝")
+    async def open_prompt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        session = self.cog._peek_r2i_prepared_session(
+            self.cache_token, self.owner_id, self.model_key
+        )
+        if session is None:
+            await interaction.response.send_message(
+                "❌ The prepared image session expired. Run `/r2i` again.", ephemeral=True
+            )
+            self.stop()
+            return
+        parent = interaction.channel
+        if not isinstance(parent, discord.TextChannel) or interaction.guild is None:
+            await interaction.response.send_message(
+                "❌ An R2I workspace can only be created from a server text channel.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            thread = await self.cog._get_or_create_r2v_workspace_thread(
+                guild=interaction.guild, user=interaction.user, parent=parent
+            )
+            embeds = []
+            for index, item in enumerate(self.selected_images, 1):
+                embed = discord.Embed(
+                    title=f"Image {index}: {discord.utils.escape_markdown(str(item.get('name') or 'Reference'))}",
+                    description="Reference image · Ready",
+                    color=discord.Color.green(),
+                )
+                source_url = str(item.get("source_url") or "").strip()
+                if source_url:
+                    embed.set_thumbnail(url=source_url)
+                embeds.append(embed)
+
+            setup_message = await thread.send(
+                content=(
+                    f"## 🖼️ {R2I_MODELS[self.model_key]['label']} · Prompt workspace\\n"
+                    "The numbered thumbnails are your references. Use `@Image1`, `@Image2`, etc. "
+                    "in your prompt to refer to them.\\n\\n"
+                    "**Write your complete image prompt as a normal message below.**\\n"
+                    "When you're ready, press **Use latest prompt message**."
+                ),
+                embeds=embeds,
+            )
+            prompt_view = R2IThreadPromptView(
+                cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
+                profile=self.profile, selected_images=self.selected_images,
+                cache_token=self.cache_token, thread=thread,
+                prompt_after_id=setup_message.id,
+            )
+            await setup_message.edit(view=prompt_view)
+            await interaction.followup.send(
+                f"✅ Your private R2I workspace is ready: {thread.mention}", ephemeral=True
+            )
+            self.stop()
+        except Exception as exc:
+            logger.exception("[R2I] STAGE=private_thread_create_failed user=%s", self.owner_id)
+            await interaction.followup.send(
+                "❌ Could not open or post to your private R2I workspace. Check the bot's "
+                "`Create Private Threads`, `Send Messages in Threads` and `Manage Threads` "
+                f"permissions. Details: {sanitize_error_text(str(exc), 250)}",
+                ephemeral=True,
+            )
+
+
+class R2IThreadPromptView(discord.ui.View):
+    """Captures a normal thread message as the R2I prompt, like the R2V flow."""
+
+    def __init__(self, *, cog, owner_id, model_key, profile, selected_images,
+                 cache_token, thread, prompt_after_id):
+        super().__init__(timeout=900)
+        self.cog = cog
+        self.owner_id = int(owner_id)
+        self.model_key = model_key
+        self.profile = dict(profile)
+        self.selected_images = list(selected_images)
+        self.cache_token = cache_token
+        self.thread = thread
+        self.prompt_after_id = int(prompt_after_id)
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This private R2I setup belongs to another user.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Use latest prompt message", style=discord.ButtonStyle.success, emoji="📝")
+    async def use_prompt(self, interaction: discord.Interaction, button: discord.ui.Button):
+        session = self.cog._peek_r2i_prepared_session(
+            self.cache_token, self.owner_id, self.model_key
+        )
+        if session is None:
+            await interaction.response.send_message(
+                "❌ The prepared image session expired. Please run `/r2i` again.",
+                ephemeral=True,
+            )
+            self.stop()
+            return
+
+        prompt_message = None
+        async for message in self.thread.history(
+            after=discord.Object(id=self.prompt_after_id), limit=30, oldest_first=False
+        ):
+            if message.author.id == self.owner_id and not message.author.bot:
+                prompt_message = message
+                break
+
+        if prompt_message is None or not prompt_message.content.strip():
+            await interaction.response.send_message(
+                "Please write your image prompt as a normal message in this thread first.",
+                ephemeral=True,
+            )
+            return
+
+        prompt = prompt_message.content.strip()
+        if len(prompt) > int(self.profile.get("prompt_limit") or 10000):
+            await interaction.response.send_message(
+                f"Prompt exceeds the {int(self.profile.get('prompt_limit') or 10000):,} character limit.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self.cog._process_r2i_submission(
+                interaction=interaction,
+                model_key=self.model_key,
+                profile=self.profile,
+                prompt=prompt,
+                selected_images=self.selected_images,
+            )
+        finally:
+            self.cog._r2i_prepared_sessions.pop(self.cache_token, None)
+            self.stop()
+
+    @discord.ui.button(label="Cancel R2I", style=discord.ButtonStyle.danger, emoji="✖️")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.cog._r2i_prepared_sessions.pop(self.cache_token, None)
+        await interaction.response.send_message(
+            "R2I setup cancelled. No image edit was started.", ephemeral=True
+        )
+        self.stop()
+
+
 class R2IImageSelectionView(discord.ui.View):
     """Select up to five images from the existing personal R2V image library."""
 
@@ -1132,13 +1300,45 @@ class R2IImageSelectionView(discord.ui.View):
                 "Select a valid number of reference images first.", ephemeral=True
             )
             return
-        await interaction.response.send_modal(
-            R2IPromptModal(
-                cog=self.cog,
-                model_key=self.model_key,
-                profile=self.profile,
-                selected_images=selected,
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            cache_token = self.cog._prepare_r2i_image_session(
+                selected, self.model_key, self.owner_id, self.guild_id
             )
+        except Exception as exc:
+            logger.exception("[R2I] STAGE=pre_form_prepare_failed model=%s user=%s",
+                             self.model_key, self.owner_id)
+            await interaction.followup.send(
+                f"❌ Could not prepare the selected images: {sanitize_error_text(str(exc), 350)}",
+                ephemeral=True,
+            )
+            return
+
+        embeds = []
+        for index, item in enumerate(selected, 1):
+            embed = discord.Embed(
+                title=f"Image {index}: {discord.utils.escape_markdown(str(item.get('name') or 'Reference'))}",
+                description="Reference image · Ready",
+                color=discord.Color.green(),
+            )
+            source_url = str(item.get("source_url") or "").strip()
+            if source_url:
+                embed.set_thumbnail(url=source_url)
+            embeds.append(embed)
+
+        view = R2IPreparedPreviewView(
+            cog=self.cog, owner_id=self.owner_id, model_key=self.model_key,
+            profile=self.profile, selected_images=selected, cache_token=cache_token,
+        )
+        await interaction.followup.send(
+            content=(
+                f"✅ **{len(selected)} reference image(s) selected and prepared.**\\n"
+                "The numbered order below is the order used for `@Image1`, `@Image2`, etc. "
+                "Open the private prompt workspace when you're ready."
+            ),
+            embeds=embeds,
+            view=view,
+            ephemeral=True,
         )
         self.stop()
 
@@ -1171,6 +1371,8 @@ class VeniceVideoCog(commands.Cog):
         # Short-lived, process-memory cache only. Canonical library entries remain URL-based.
         self._r2v_prepared_sessions: dict[str, dict[str, Any]] = {}
         self._r2v_prepared_session_ttl = 15 * 60
+        self._r2i_prepared_sessions: dict[str, dict[str, Any]] = {}
+        self._r2i_prepared_session_ttl = 15 * 60
         self._r2v_thread_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._starter_ready = False
 
@@ -2478,6 +2680,59 @@ class VeniceVideoCog(commands.Cog):
 
 
     # ---------- reference-to-image ----------
+    def _prune_r2i_prepared_sessions(self):
+        now = asyncio.get_running_loop().time()
+        expired = [
+            token for token, session in self._r2i_prepared_sessions.items()
+            if now - session["created_at"] > self._r2i_prepared_session_ttl
+        ]
+        for token in expired:
+            self._r2i_prepared_sessions.pop(token, None)
+        while len(self._r2i_prepared_sessions) > 20:
+            oldest = min(
+                self._r2i_prepared_sessions,
+                key=lambda key: self._r2i_prepared_sessions[key]["created_at"],
+            )
+            self._r2i_prepared_sessions.pop(oldest, None)
+
+    def _prepare_r2i_image_session(self, selected_images, model_key, owner_id, guild_id):
+        """Validate and cache the ordered R2I reference URLs without downloading them."""
+        self._prune_r2i_prepared_sessions()
+        prepared = []
+        for index, item in enumerate(selected_images, 1):
+            url = str(item.get("source_url") or "").strip()
+            parsed = urlparse(url)
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username or parsed.password):
+                raise ValueError(f"Image {index} does not have a valid public HTTP(S) URL.")
+            prepared.append({
+                "label": str(item.get("name") or f"Image {index}"),
+                "image_id": item.get("image_id"),
+                "source_url": url,
+                "width": item.get("width"),
+                "height": item.get("height"),
+            })
+        token = uuid.uuid4().hex
+        self._r2i_prepared_sessions[token] = {
+            "owner_id": int(owner_id),
+            "guild_id": int(guild_id),
+            "model_key": model_key,
+            "created_at": asyncio.get_running_loop().time(),
+            "images": prepared,
+        }
+        self._prune_r2i_prepared_sessions()
+        logger.info("[R2I] STAGE=pre_form_prepare_done user=%s model=%s images=%d token=%s",
+                    owner_id, model_key, len(prepared), token[:8])
+        return token
+
+    def _peek_r2i_prepared_session(self, token, owner_id, model_key):
+        self._prune_r2i_prepared_sessions()
+        session = self._r2i_prepared_sessions.get(token)
+        if (not session or session["owner_id"] != int(owner_id)
+                or session["model_key"] != model_key):
+            return None
+        return session
+
     async def _get_r2i_model_profile(self, model_key: str) -> dict[str, Any]:
         """Resolve the selected edit model against Venice's live inpaint catalog."""
         if model_key not in R2I_MODELS:
