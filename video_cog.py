@@ -1116,7 +1116,7 @@ class R2IPreparedPreviewView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="Open R2I prompt workspace", style=discord.ButtonStyle.success, emoji="📝")
+    @discord.ui.button(label="Open R2I prompt workspace", style=discord.ButtonStyle.success, emoji="📝", row=2)
     async def open_prompt(self, interaction: discord.Interaction, button: discord.ui.Button):
         session = self.cog._peek_r2i_prepared_session(
             self.cache_token, self.owner_id, self.model_key
