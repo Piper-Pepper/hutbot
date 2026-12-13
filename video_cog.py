@@ -573,8 +573,8 @@ class R2VThreadPromptView(discord.ui.View):
         self.selected_images = list(selected_images)
         self.cache_token, self.thread = cache_token, thread
         self.prompt_after_id = int(prompt_after_id)
-        self.resolution = resolution
-        self.aspect_ratio = aspect_ratio
+        # This prompt-capture view intentionally has no resolution/aspect state.
+        # Those controls belong to R2VResolutionView, shown after prompt capture.
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id:
