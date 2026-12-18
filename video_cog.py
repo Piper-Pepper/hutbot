@@ -3079,17 +3079,49 @@ class VeniceVideoCog(commands.Cog):
     async def r2i(
         self, interaction: discord.Interaction, model: app_commands.Choice[str],
     ):
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            await send_ephemeral(interaction, "❌ `/r2i` can only be used inside the server.")
+        # Acknowledge the slash command before doing even lightweight setup.
+        # Discord requires the initial response within ~3 seconds; doing this
+        # first avoids spending that window on validation or other callbacks.
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.NotFound:
+            # The interaction token has already expired (often because the event
+            # loop was delayed before this callback could run). There is no valid
+            # response channel left, so log it cleanly instead of raising a
+            # noisy CommandInvokeError.
+            logger.warning(
+                "[R2I] STAGE=interaction_expired user=%s model=%s interaction_id=%s",
+                getattr(interaction.user, "id", "unknown"),
+                getattr(model, "value", "unknown"),
+                getattr(interaction, "id", "unknown"),
+            )
             return
-        if not has_video_access(interaction.user):
-            await send_video_role_locked(interaction)
-            return
-        if not VENICE_API_KEY:
-            await send_ephemeral(interaction, "❌ `VENICE_API_KEY` is missing.")
+        except discord.HTTPException:
+            logger.exception(
+                "[R2I] STAGE=interaction_defer_failed user=%s model=%s interaction_id=%s",
+                getattr(interaction.user, "id", "unknown"),
+                getattr(model, "value", "unknown"),
+                getattr(interaction, "id", "unknown"),
+            )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.followup.send(
+                "❌ `/r2i` can only be used inside the server.", ephemeral=True
+            )
+            return
+        if not has_video_access(interaction.user):
+            await interaction.followup.send(
+                "❌ You don't have access to R2I. A video-access role is required.",
+                ephemeral=True,
+            )
+            return
+        if not VENICE_API_KEY:
+            await interaction.followup.send(
+                "❌ `VENICE_API_KEY` is missing.", ephemeral=True
+            )
+            return
+
         try:
             profile = await self._get_r2i_model_profile(model.value)
             images = await self.r2v_projects.list_library_images(
