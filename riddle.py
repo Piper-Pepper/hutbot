@@ -1544,21 +1544,15 @@ class RiddleCog(commands.Cog):
         await self._sweep_legacy_wrong_posts(rid)
 
         ch = await self.resolve_sendable(RIDDLE_CHANNEL_ID)
+        deferred_cancel = False
+        fresh_msg = None
+        solution_url = riddle_row.get("solution_url")
+
         if ch is not None:
             # ---- 4) fresh big solved post (no pings) ----
+            # Publish the permanent solved record FIRST. Downloading an
+            # optional image must never delay or prevent this message.
             try:
-                # The solution image is sent as its own native Discord spoiler
-                # message AFTER the solution text and BEFORE the winner ping.
-                # It must NOT be rendered via attachment:// inside an embed,
-                # because that loses Discord's reveal control.
-                solution_file = None
-                solution_url = riddle_row.get("solution_url")
-                if is_http_url(solution_url):
-                    solution_file = await make_solution_spoiler_file(solution_url)
-
-                # 1) The permanent solved record contains the riddle, answer
-                #    and solution text, but never embeds the solution image:
-                #    Discord embed images cannot carry a native spoiler reveal.
                 solved_embed = build_fresh_solved_post_embed(
                     guild, riddle_row, solver_mention, solver_name,
                     solver_avatar, submitted_answer, wrong_count,
@@ -1568,12 +1562,36 @@ class RiddleCog(commands.Cog):
                     embed=solved_embed,
                     allowed_mentions=discord.AllowedMentions.none())
 
-                await self.repo.set_solved_post_ref(rid, fresh_msg.channel.id, fresh_msg.id)
+                riddle_row["solved_post_channel_id"] = fresh_msg.channel.id
+                riddle_row["solved_post_message_id"] = fresh_msg.id
+                await self.repo.set_solved_post_ref(
+                    rid, fresh_msg.channel.id, fresh_msg.id)
+                logger.info("Fresh solved post published for riddle %s (message %s)",
+                            rid, fresh_msg.id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Failed to post fresh solved message")
 
-                # 2) Upload the solution image as a separate native Discord
-                #    spoiler attachment, with a label identifying its riddle.
-                #    If upload/download fails, keep the same label and provide
-                #    only a spoiler-hidden link.
+            # ---- 4b) solution image (native spoiler attachment) ----
+            # This stage is deliberately isolated from both the solved record
+            # above and the winner notification below. A stale/invalid image
+            # URL or upload failure must not suppress the winner post.
+            if fresh_msg is not None and is_http_url(solution_url):
+                solution_file = None
+                try:
+                    solution_file = await make_solution_spoiler_file(solution_url)
+                except asyncio.CancelledError:
+                    # Defer cancellation until after the winner notification.
+                    # The image is optional; the winner notification is not.
+                    deferred_cancel = True
+                    logger.warning(
+                        "Image download cancelled for riddle %s; continuing to winner post",
+                        rid)
+                except Exception:
+                    logger.exception(
+                        "Unexpected failure preparing solution image for riddle %s", rid)
+
                 solution_image_label = f"🖼️ **Solution Image for Riddle #{rid}**"
                 if solution_file is not None:
                     try:
@@ -1581,41 +1599,61 @@ class RiddleCog(commands.Cog):
                             content=solution_image_label,
                             file=solution_file,
                             allowed_mentions=discord.AllowedMentions.none())
+                        logger.info("Solution image spoiler posted for riddle %s", rid)
                     except asyncio.CancelledError:
-                        raise
-                    except discord.HTTPException:
+                        deferred_cancel = True
                         solution_file.close()
-                        logger.exception("Could not upload the solution image spoiler")
-                        if is_http_url(solution_url):
+                        logger.warning(
+                            "Image upload cancelled for riddle %s; continuing to winner post",
+                            rid)
+                    except Exception:
+                        solution_file.close()
+                        logger.exception(
+                            "Could not upload solution image spoiler for riddle %s", rid)
+                        try:
                             await ch.send(
-                                content=f"{solution_image_label}\n||[Reveal solution image]({solution_url})||",
+                                content=f"{solution_image_label}\n"
+                                        f"||[Reveal solution image]({solution_url})||",
                                 allowed_mentions=discord.AllowedMentions.none())
-                elif is_http_url(solution_url):
+                        except asyncio.CancelledError:
+                            deferred_cancel = True
+                            logger.warning(
+                                "Solution image fallback send cancelled for riddle %s", rid)
+                        except Exception:
+                            logger.exception(
+                                "Could not post solution image fallback for riddle %s", rid)
+                elif not deferred_cancel:
                     logger.warning(
                         "Solution image could not be downloaded; posting spoiler-hidden link")
-                    await ch.send(
-                        content=f"{solution_image_label}\n||[Reveal solution image]({solution_url})||",
-                        allowed_mentions=discord.AllowedMentions.none())
-                # Local copy as well – everything below builds its jump links
-                # from this dict, not from a second DB read.
-                riddle_row["solved_post_channel_id"] = fresh_msg.channel.id
-                riddle_row["solved_post_message_id"] = fresh_msg.id
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Failed to post fresh solved message")
+                    try:
+                        await ch.send(
+                            content=f"{solution_image_label}\n"
+                                    f"||[Reveal solution image]({solution_url})||",
+                            allowed_mentions=discord.AllowedMentions.none())
+                    except asyncio.CancelledError:
+                        deferred_cancel = True
+                        logger.warning(
+                            "Solution image fallback send cancelled for riddle %s", rid)
+                    except Exception:
+                        logger.exception(
+                            "Could not post solution image fallback for riddle %s", rid)
 
         # ---- 5) close the attempt log (edit in place, links to the winner) ----
-        if KEEP_WRONG_LOG_AFTER_SOLVE:
-            try:
+        # The log remains between the spoiler image and the winner notification,
+        # preserving the established channel reading order.
+        try:
+            if KEEP_WRONG_LOG_AFTER_SOLVE:
                 await self._render_wrong_log(guild, riddle_row, solved=True,
                                              winner_name=solver_name)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Failed to close the attempt log for riddle %s", rid)
-        else:
-            await self._drop_wrong_log(rid)
+            else:
+                await self._drop_wrong_log(rid)
+        except asyncio.CancelledError:
+            deferred_cancel = True
+            logger.warning(
+                "Attempt-log close cancelled for riddle %s; continuing to winner post",
+                rid)
+        except Exception:
+            logger.exception("Failed to close the attempt log for riddle %s", rid)
 
         if ch is not None:
             # ---- 6) small ping post ----
@@ -1623,7 +1661,7 @@ class RiddleCog(commands.Cog):
                 role_ping = self.build_ping_content(guild,
                                                     riddle_row.get("mention_role_ids"))
                 ping_content = " ".join(p for p in (role_ping, solver_mention) if p) or None
-                await ch.send(
+                winner_msg = await ch.send(
                     content=ping_content,
                     embed=build_solved_ping_post_embed(
                         guild, riddle_row, solver_mention, solver_avatar,
@@ -1632,10 +1670,14 @@ class RiddleCog(commands.Cog):
                         wrong_count=wrong_count),
                     allowed_mentions=discord.AllowedMentions(
                         users=True, roles=True, everyone=False))
+                logger.info("Solved winner ping posted for riddle %s (message %s)",
+                            rid, winner_msg.id)
             except asyncio.CancelledError:
-                raise
+                deferred_cancel = True
+                logger.warning(
+                    "Winner ping send cancelled for riddle %s", rid)
             except Exception:
-                logger.exception("Failed to post solved ping message")
+                logger.exception("Failed to post solved ping message for riddle %s", rid)
 
         # ---- 7) clean up remaining vote messages ----
         # The winning submission's vote post is kept and annotated by the
@@ -1647,6 +1689,12 @@ class RiddleCog(commands.Cog):
             await self.post_xp_reminder_to_vote_channel(
                 guild, solver_id, xp_gain,
                 to_int(riddle_row.get("riddle_no"), 0), riddle_row)
+
+        # Cancellation during optional image/log work is deferred until the
+        # winner notification and the remaining solve bookkeeping have had
+        # their chance to complete.
+        if deferred_cancel:
+            raise asyncio.CancelledError
 
     # ==========================================================================
     # WRONG FLOW
