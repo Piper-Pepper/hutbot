@@ -424,13 +424,13 @@ class R2VResolutionView(discord.ui.View):
 
     @discord.ui.button(label="Check price & balance", style=discord.ButtonStyle.success, row=3)
     async def start_rendering(self, interaction, button):
-        logger.info("[R2V] STAGE=balance_begin user=%s model=%s",
+        logger.info("[R2V] STAGE=preflight_begin user=%s model=%s",
                     interaction.user.id, self.model_key)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        # Check the account first. This gives us a useful balance/access error
-        # before contacting the quote endpoint, which may otherwise return an
-        # opaque 502 when the account cannot spend.
+        # Balance and permission endpoints are informational only. Their
+        # response must never prevent the user from attempting a render.
+        balance = {}
         try:
             balance = await self.cog._get_venice_balance_snapshot()
             logger.info(
@@ -438,42 +438,12 @@ class R2VResolutionView(discord.ui.View):
                 interaction.user.id, self.model_key, balance.get("diem"),
                 balance.get("usd"), balance.get("bundled"),
                 balance.get("access_permitted"))
-        except Exception as balance_exc:
-            logger.exception("[R2V] STAGE=balance_failed model=%s", self.model_key)
-            await interaction.followup.send(
-                "❌ Could not retrieve the Venice balance, so the R2V price check was not attempted.\n"
-                f"**Balance error:** {sanitize_error_text(str(balance_exc), 450)}\n"
-                "No render was started.", ephemeral=True)
-            return
+        except Exception:
+            logger.exception(
+                "[R2V] STAGE=balance_unavailable model=%s; continuing to quote/render",
+                self.model_key)
 
-        if balance.get("access_permitted") is False:
-            await interaction.followup.send(
-                "⛔ Venice reports that inference is not currently permitted for this API key. "
-                "The R2V price check was skipped and no render was started.",
-                ephemeral=True)
-            return
-
-        known_total = balance.get("known_total_usd")
-        if known_total is not None and known_total <= 0:
-            def zero_balance_value(key, suffix):
-                value = balance.get(key)
-                return "not reported" if value is None else f"{value:.4f} {suffix}"
-
-            embed = discord.Embed(
-                title="⛔ No visible Venice balance",
-                description=(
-                    "The balance endpoint reports no available DIEM, USD, or bundled credits. "
-                    "The R2V price check was skipped. Please top up the account or check the API key. "
-                    "No render was started."),
-                color=discord.Color.red())
-            embed.add_field(name="DIEM", value=zero_balance_value("diem", "DIEM"), inline=True)
-            embed.add_field(name="USD", value=zero_balance_value("usd", "USD"), inline=True)
-            embed.add_field(name="Bundled credits", value=zero_balance_value("bundled", "credits"), inline=True)
-            embed.add_field(name="API access permitted",
-                            value=str(balance.get("access_permitted", "not reported")), inline=True)
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
-
+        quote = None
         logger.info("[R2V] STAGE=quote_begin user=%s model=%s resolution=%s duration=%s",
                     interaction.user.id, self.model_key, self.resolution, self.duration)
         try:
@@ -481,35 +451,30 @@ class R2VResolutionView(discord.ui.View):
                 R2V_MODELS[self.model_key]["id"], self.duration,
                 self.resolution, self.aspect_value)
         except Exception as quote_exc:
-            logger.exception("[R2V] STAGE=quote_failed model=%s", self.model_key)
-            embed = discord.Embed(
-                title="⚠️ R2V Price Quote Unavailable",
-                description=(
-                    "The Venice balance was retrieved, but the quote endpoint failed. "
-                    "This is not, by itself, proof of insufficient credits.\n\n"
-                    f"**Quote error:** {sanitize_error_text(str(quote_exc), 500)}\n"
-                    "No render was started."),
-                color=discord.Color.orange())
-
-            def balance_value(key, suffix):
-                value = balance.get(key)
-                return "not reported" if value is None else f"{value:.4f} {suffix}"
-
-            embed.add_field(name="DIEM", value=balance_value("diem", "DIEM"), inline=True)
-            embed.add_field(name="USD", value=balance_value("usd", "USD"), inline=True)
-            embed.add_field(name="Bundled credits", value=balance_value("bundled", "credits"), inline=True)
-            embed.add_field(name="API access permitted",
-                            value=str(balance.get("access_permitted", "not reported")), inline=True)
-            if balance.get("next_epoch") is not None:
-                embed.add_field(name="Next epoch", value=str(balance["next_epoch"]), inline=True)
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
+            logger.exception(
+                "[R2V] STAGE=quote_unavailable model=%s; allowing manual render attempt",
+                self.model_key)
 
         quote_view = R2VCostConfirmView(
             cog=self.cog, owner_id=self.owner_id, parent_view=self,
             quote=quote, balance=balance)
-        embed = self.cog._r2v_cost_embed(
-            self.model_key, self.duration, self.resolution, quote, balance)
+
+        if quote is not None:
+            embed = self.cog._r2v_cost_embed(
+                self.model_key, self.duration, self.resolution, quote, balance)
+        else:
+            embed = discord.Embed(
+                title="⚠️ Price quote unavailable",
+                description=(
+                    "Venice did not provide a price quote (and the balance may also be unavailable). "
+                    "You can still choose **Confirm render**. The bot will submit the job directly; "
+                    "Venice will decide whether the API key can run it."),
+                color=discord.Color.orange())
+            embed.add_field(
+                name="Render",
+                value=f"**{R2V_MODELS[self.model_key]['label']}**\n{self.duration}s · {self.resolution}",
+                inline=False)
+
         await interaction.followup.send(
             embed=embed, view=quote_view, ephemeral=True)
 
@@ -518,7 +483,8 @@ class R2VCostConfirmView(discord.ui.View):
     def __init__(self, *, cog, owner_id, parent_view, quote, balance):
         super().__init__(timeout=300)
         self.cog, self.owner_id, self.parent_view = cog, owner_id, parent_view
-        self.quote, self.balance = float(quote), balance
+        self.quote = float(quote) if quote is not None else None
+        self.balance = balance or {}
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id:
@@ -531,19 +497,8 @@ class R2VCostConfirmView(discord.ui.View):
     async def confirm(self, interaction, button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            # Refresh immediately before queueing because the shared account may
-            # have been used by another integration since the quote was shown.
-            latest = await self.cog._get_venice_balance_snapshot()
-            if latest.get("access_permitted") is False:
-                await interaction.followup.send(
-                    "⛔ Venice currently blocks inference with this API key. No render was started.",
-                    ephemeral=True)
-                return
-            if latest.get("known_total_usd") is not None and latest["known_total_usd"] + 1e-9 < self.quote:
-                await interaction.followup.send(
-                    "⛔ The visible balance is now below this quote. No render was started.",
-                    ephemeral=True)
-                return
+            # Do not locally gate the submission on accessPermitted or the
+            # displayed balance. Always let Venice make the final decision.
             await self.cog._process_r2v_submission(
                 interaction, self.parent_view.model_key, self.parent_view.prompt,
                 self.parent_view.aspect_value, self.parent_view.duration,
