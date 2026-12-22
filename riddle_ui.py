@@ -162,13 +162,8 @@ def _avatar_big(url: Optional[str], size: int = SOLVER_AVATAR_SIZE) -> Optional[
 
 
 def _riddle_display_no(riddle: dict) -> int:
-    """
-    riddle_no is an identity assigned at creation – never recomputed from the
-    solved total. The panel used to derive it positionally (solved + slot),
-    which drifted from the number shown in the channel whenever an excluded
-    user solved a riddle.
-    """
-    return to_int((riddle or {}).get("riddle_no"), to_int((riddle or {}).get("id"), 0))
+    """Use the database primary key as the one public riddle number."""
+    return to_int((riddle or {}).get("id"), 0)
 
 
 def _tag(riddle: dict) -> str:

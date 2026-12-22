@@ -1646,7 +1646,7 @@ class RiddleCog(commands.Cog):
         if not is_excluded and xp_gain > 0:
             await self.post_xp_reminder_to_vote_channel(
                 guild, solver_id, xp_gain,
-                to_int(riddle_row.get("riddle_no"), 0), riddle_row)
+                rid, riddle_row)
 
     # ==========================================================================
     # WRONG FLOW
